@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildProof } from '../src/domain/proof';
-import { can, invalidatedStates, requireExactApproval, requireExpectedRevision } from '../src/domain/workflow';
+import { can, canReadSourceVisibility, invalidatedStates, requireExactApproval, requireExpectedRevision } from '../src/domain/workflow';
 import { baseInput, withFinalReplacement } from '../src/fixtures/demo';
 
 describe('workflow safety policy', () => {
@@ -36,6 +36,17 @@ describe('workflow safety policy', () => {
     expect(can('operator', 'record-follow-up')).toBe(false);
     expect(can('analyst', 'record-follow-up')).toBe(true);
     expect(can('supervisor', 'record-follow-up')).toBe(true);
+  });
+
+  it('separates agent execution from source visibility', () => {
+    expect(can('viewer', 'run-evidence-agent')).toBe(false);
+    expect(can('analyst', 'run-evidence-agent')).toBe(false);
+    expect(can('supervisor', 'run-evidence-agent')).toBe(true);
+    expect(can('operator', 'run-evidence-agent')).toBe(true);
+    expect(canReadSourceVisibility('supervisor', 'case-team')).toBe(true);
+    expect(canReadSourceVisibility('supervisor', 'billing-supervisors')).toBe(true);
+    expect(canReadSourceVisibility('supervisor', 'operators')).toBe(false);
+    expect(canReadSourceVisibility('operator', 'operators')).toBe(true);
   });
 
   it('rejects a stale displayed revision', () => {

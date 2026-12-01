@@ -71,6 +71,28 @@ interface PlatformSpikeView {
   } | null;
   updatedAt: string;
 }
+interface EvidenceAgentView {
+  runId: string;
+  revision: number;
+  status: 'queued' | 'running' | 'model-complete' | 'completed' | 'failed' | 'superseded';
+  attempt: number;
+  terminalReason: string | null;
+  model: string | null;
+  promptVersion: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  estimatedCostMicrousd: number | null;
+  durationMs: number | null;
+  toolCalls: number | null;
+  pack: {
+    summary: string;
+    terminalReason: 'completed' | 'incomplete' | 'access-denied' | 'budget-exhausted' | 'stale-revision';
+    needsHumanReview: boolean;
+    coverage: { complete: boolean; missingClosureCriticalSourceIds: string[] };
+    contradictions: Array<{ contradictionId: string }>;
+  } | null;
+  updatedAt: string;
+}
 interface SourceManifestView {
   schemaVersion: '1.0';
   sourceId: string;
@@ -94,6 +116,7 @@ interface WorkspaceResponse {
     occurredAt: string;
   } | null;
   platformSpike?: PlatformSpikeView | null;
+  evidenceAgent?: EvidenceAgentView | null;
   automationSetup?: {
     project: { id: string; key: string };
     enabled: boolean;
@@ -101,7 +124,12 @@ interface WorkspaceResponse {
     discoveredNoticeFieldId: string | null;
     canManageConfiguration: boolean;
   };
-  development?: { recoveryTestEnabled?: boolean; platformSpikeEnabled?: boolean; openAiConfigured?: boolean };
+  development?: {
+    recoveryTestEnabled?: boolean;
+    platformSpikeEnabled?: boolean;
+    evidenceAgentEnabled?: boolean;
+    openAiConfigured?: boolean;
+  };
 }
 
 const localSourceManifests: SourceManifestView[] = [
@@ -255,8 +283,10 @@ function App() {
   const [intake, setIntake] = useState<WorkspaceResponse['intake']>(null);
   const [recoveryTestEnabled, setRecoveryTestEnabled] = useState(false);
   const [platformSpikeEnabled, setPlatformSpikeEnabled] = useState(false);
+  const [evidenceAgentEnabled, setEvidenceAgentEnabled] = useState(false);
   const [openAiConfigured, setOpenAiConfigured] = useState(false);
   const [platformSpike, setPlatformSpike] = useState<PlatformSpikeView | null>(null);
+  const [evidenceAgent, setEvidenceAgent] = useState<EvidenceAgentView | null>(null);
   const [automationSetup, setAutomationSetup] = useState<WorkspaceResponse['automationSetup']>();
 
   useEffect(() => {
@@ -266,8 +296,10 @@ function App() {
       if (!isWorkspaceResponse(result)) throw new Error('The app returned an invalid workspace response.');
       setRecoveryTestEnabled(result.development?.recoveryTestEnabled === true);
       setPlatformSpikeEnabled(result.development?.platformSpikeEnabled === true);
+      setEvidenceAgentEnabled(result.development?.evidenceAgentEnabled === true);
       setOpenAiConfigured(result.development?.openAiConfigured === true);
       setPlatformSpike(result.platformSpike ?? null);
+      setEvidenceAgent(result.evidenceAgent ?? null);
       setAutomationSetup(result.automationSetup);
       setSourceManifests(result.sourceManifests ?? []);
       setIntake(result.intake ?? null);
@@ -286,6 +318,17 @@ function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [forgeMode, platformSpike?.status, platformSpike?.runId]);
+
+  useEffect(() => {
+    if (!forgeMode || !evidenceAgent || !['queued', 'running'].includes(evidenceAgent.status)) return;
+    const timer = window.setInterval(() => {
+      void callForge<WorkspaceResponse>('getCase').then((workspace) => {
+        setEvidenceAgent(workspace.evidenceAgent ?? null);
+        setHistory(workspace.history ?? []);
+      }).catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [forgeMode, evidenceAgent?.status, evidenceAgent?.runId]);
 
   function showMessage(text: string, tone: 'success' | 'danger' | 'information' = 'information') { setMessage(text); setMessageTone(tone); }
   async function act(action: Action) {
@@ -414,6 +457,20 @@ function App() {
     } finally { setBusy(false); }
   }
 
+  async function startEvidenceAgent() {
+    if (!forgeMode) return;
+    setBusy(true); setMessage('');
+    try {
+      const result = await callForge<EvidenceAgentView>('startEvidenceAgent');
+      setEvidenceAgent(result);
+      showMessage(result.status === 'completed'
+        ? 'The evidence review is already complete for this evidence version.'
+        : 'Evidence review is queued. It can summarize and flag gaps, but it cannot approve or change the financial result.', 'information');
+    } catch (error: unknown) {
+      showMessage(error instanceof Error ? error.message : 'Evidence review could not be started.', 'danger');
+    } finally { setBusy(false); }
+  }
+
   async function configureAutomatedIntake(enabled: boolean) {
     if (!forgeMode || !automationSetup?.discoveredNoticeFieldId) return;
     setBusy(true); setMessage('');
@@ -446,6 +503,14 @@ function App() {
     {message && <div role="status" className={`message-bar ${messageTone}`}>{message}<button aria-label="Dismiss message" onClick={() => setMessage('')}>×</button></div>}
     {intake?.outcome === 'awaiting-inputs' && <SectionMessage appearance="warning" title="Automated intake is waiting for evidence"><p>The payer-reported fix was recognized, but verification did not start. Add these source records, then move the request into “Payer reports fixed” again:</p><ul>{(Array.isArray(intake.missing) ? intake.missing : []).map((item) => <li key={String(item)}>{intakeMissingLabel(String(item))}</li>)}</ul><p>No model call was made.</p></SectionMessage>}
     {intake?.outcome === 'eligible' && <SectionMessage appearance="success" title="Automated intake checks passed"><p>The payer notice, claims list, payment rule, and payment activity are ready for verification. The intake check itself used no model call.</p></SectionMessage>}
+    {evidenceAgentEnabled && <SectionMessage appearance={evidenceAgent?.status === 'completed' ? 'success' : 'information'} title="Evidence review assistant">
+      <p>{evidenceAgent?.pack?.summary ?? 'The assistant can read the authorized case sources, identify contradictions, and show whether required evidence was covered. It cannot approve closure or change payment results.'}</p>
+      {evidenceAgent?.pack && <p>{evidenceAgent.pack.coverage.complete ? 'All required sources were checked.' : `${evidenceAgent.pack.coverage.missingClosureCriticalSourceIds.length} required source(s) were not checked.`} {evidenceAgent.pack.contradictions.length} contradiction(s) found.</p>}
+      <Button isDisabled={busy || !openAiConfigured || !can(view.actorRole, 'run-evidence-agent') || Boolean(evidenceAgent && ['queued', 'running', 'completed'].includes(evidenceAgent.status))} onClick={() => void startEvidenceAgent()}>
+        {evidenceAgent && ['queued', 'running'].includes(evidenceAgent.status) ? 'Evidence review running' : evidenceAgent?.status === 'completed' ? 'Evidence review complete' : 'Review evidence'}
+      </Button>
+      {!openAiConfigured && <p>An encrypted OpenAI key must be configured before evidence review can run.</p>}
+    </SectionMessage>}
     <Tabs id="case-workspace" selected={selectedTab} onChange={setSelectedTab}><TabList><Tab>Summary</Tab><Tab>Claims {attentionCount ? `(${attentionCount})` : ''}</Tab><Tab>Included claims and evidence</Tab><Tab>Payer follow-up</Tab><Tab>Review history</Tab></TabList>
       <TabPanel><div className="tab-content overview-grid"><section className="main-column">
         {view.approval.status === 'invalidated' ? <SectionMessage appearance="warning" title="New payment activity reopened this review"><p>An earlier closure approval is no longer current. Review the affected claim before approving again.</p></SectionMessage> : attentionCount ? <SectionMessage appearance="warning" title={`${attentionCount} service line${attentionCount === 1 ? ' needs' : 's need'} review`}><p>Resolve the missing, different, or uncertain results before this correction review can close.</p></SectionMessage> : currentApproval ? <SectionMessage appearance="success" title="Closure is approved"><p>The financial decision is current. The Jira update is {sentence(view.projectionStatus).toLowerCase()}.</p></SectionMessage> : <SectionMessage appearance="information" title="Ready for closure"><p>All included service lines match the expected payment. A billing supervisor must approve this evidence version.</p></SectionMessage>}

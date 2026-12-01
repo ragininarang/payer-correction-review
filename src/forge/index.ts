@@ -13,10 +13,22 @@ import {
   nextPlatformSpikeFailureStatus,
   type PlatformSpikeGraphResult,
 } from '../agents/platformSpike';
+import {
+  EVIDENCE_AGENT_MAX_MODEL_CALLS,
+  EVIDENCE_AGENT_MAX_TOOL_CALLS,
+  EVIDENCE_AGENT_MODEL,
+  EVIDENCE_AGENT_PROMPT_VERSION,
+  EvidencePackSchema,
+  openAiEvidenceRuntime,
+  runEvidenceAgent,
+  type EvidencePack,
+  type EvidenceSourceDescriptor,
+} from '../agents/evidence';
 import { buildProof } from '../domain/proof';
 import { approvedProjection, invalidatedProjection, isMatchingProjection, nextProjectionStatus } from '../domain/projection';
 import type { CorrectionProof, ProofInput } from '../domain/types';
 import {
+  activeSourceManifests,
   customFieldText,
   evaluateIntakeTransition,
   intakeStatusChange,
@@ -34,6 +46,8 @@ import {
   type FollowUpOutcome,
 } from '../domain/ledger';
 import {
+  can,
+  canReadSourceVisibility,
   invalidatedStates,
   requireCommand,
   requireExactApproval,
@@ -112,6 +126,8 @@ interface StageRunRow {
   updated_at: string;
 }
 
+interface StageTelemetryRow { telemetry_json: string }
+
 interface ProjectConfigRow {
   project_id: string;
   project_key: string;
@@ -130,6 +146,16 @@ interface SourceManifestRow {
   content_hash: string;
   manifest_json: string;
   registered_by: string;
+  registered_at: string;
+}
+
+interface SourceDocumentRow {
+  document_key: string;
+  issue_id: string;
+  source_id: string;
+  source_version: string;
+  content_hash: string;
+  content_json: string;
   registered_at: string;
 }
 
@@ -169,6 +195,23 @@ interface PlatformSpikeView {
   updatedAt: string;
 }
 
+interface EvidenceAgentView {
+  runId: string;
+  revision: number;
+  status: StageRunRow['status'];
+  attempt: number;
+  terminalReason: string | null;
+  model: string | null;
+  promptVersion: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  estimatedCostMicrousd: number | null;
+  durationMs: number | null;
+  toolCalls: number | null;
+  pack: EvidencePack | null;
+  updatedAt: string;
+}
+
 interface PlatformSpikeEventBody extends Record<string, unknown> {
   stageRunId: string;
   issueId: string;
@@ -176,7 +219,14 @@ interface PlatformSpikeEventBody extends Record<string, unknown> {
   phase: 'execute' | 'resume';
 }
 
+interface EvidenceAgentEventBody extends Record<string, unknown> {
+  stageRunId: string;
+  issueId: string;
+  revision: number;
+}
+
 const platformSpikeQueue = new Queue<PlatformSpikeEventBody>({ key: 'platform-spike-queue' });
+const evidenceAgentQueue = new Queue<EvidenceAgentEventBody>({ key: 'evidence-agent-queue' });
 
 interface CaseView {
   step: Step;
@@ -341,6 +391,16 @@ const createSourceManifests = `CREATE TABLE IF NOT EXISTS correction_source_mani
   registered_at VARCHAR(40) NOT NULL,
   UNIQUE KEY correction_manifest_identity (issue_id, source_id)
 )`;
+const createSourceDocuments = `CREATE TABLE IF NOT EXISTS correction_source_documents (
+  document_key VARCHAR(220) PRIMARY KEY,
+  issue_id VARCHAR(128) NOT NULL,
+  source_id VARCHAR(128) NOT NULL,
+  source_version VARCHAR(64) NOT NULL,
+  content_hash VARCHAR(64) NOT NULL,
+  content_json MEDIUMTEXT NOT NULL,
+  registered_at VARCHAR(40) NOT NULL,
+  UNIQUE KEY correction_document_identity (issue_id, source_id)
+)`;
 const createIntakeEvents = `CREATE TABLE IF NOT EXISTS correction_intake_events (
   intake_event_id VARCHAR(128) PRIMARY KEY,
   issue_id VARCHAR(128) NOT NULL,
@@ -371,6 +431,7 @@ migrationRunner.enqueue('v012_stage_run_results', 'ALTER TABLE correction_stage_
 migrationRunner.enqueue('v013_project_config', createProjectConfig);
 migrationRunner.enqueue('v014_source_manifests', createSourceManifests);
 migrationRunner.enqueue('v015_intake_events', createIntakeEvents);
+migrationRunner.enqueue('v016_source_documents', createSourceDocuments);
 
 export async function runMigration(): Promise<void> {
   await migrationRunner.run();
@@ -439,6 +500,7 @@ export async function runRecovery(): Promise<void> {
       .bindParams('applied', row.revision, event.event_key, 'pending').execute();
   }
   await recoverPlatformSpikeDispatch();
+  await recoverEvidenceAgentDispatch();
   await recoverMissingJiraEffects();
   await recoverJiraEffects();
 }
@@ -692,6 +754,36 @@ async function registerSourceManifest(issueId: string, manifest: SourceManifest,
   ).execute();
 }
 
+async function registerSourceDocument(
+  issueId: string,
+  manifest: SourceManifest,
+  content: Record<string, unknown>,
+): Promise<void> {
+  const hash = contentHash(content);
+  if (hash !== manifest.contentHash) throw new Error('Source document content does not match its registered manifest.');
+  const documentKey = `${issueId}:${manifest.sourceId}`;
+  const existing = await sql.prepare<SourceDocumentRow>(`SELECT document_key, issue_id, source_id, source_version,
+    content_hash, content_json, registered_at FROM correction_source_documents
+    WHERE issue_id = ? AND source_id = ?`).bindParams(issueId, manifest.sourceId).execute();
+  const current = existing.rows[0];
+  if (current && (current.content_hash !== hash || current.source_version !== manifest.sourceVersion)) {
+    throw new Error('This source document identity is already bound to different content or version.');
+  }
+  if (current) return;
+  await sql.prepare(`INSERT INTO correction_source_documents
+    (document_key, issue_id, source_id, source_version, content_hash, content_json, registered_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).bindParams(
+    documentKey, issueId, manifest.sourceId, manifest.sourceVersion, hash, JSON.stringify(content), new Date().toISOString(),
+  ).execute();
+}
+
+async function readSourceDocument(issueId: string, sourceId: string, sourceVersion: string): Promise<SourceDocumentRow | null> {
+  const result = await sql.prepare<SourceDocumentRow>(`SELECT document_key, issue_id, source_id, source_version,
+    content_hash, content_json, registered_at FROM correction_source_documents
+    WHERE issue_id = ? AND source_id = ? AND source_version = ?`).bindParams(issueId, sourceId, sourceVersion).execute();
+  return result.rows[0] ?? null;
+}
+
 function syntheticManifest(
   sourceKind: SourceManifest['sourceKind'],
   sourceId: string,
@@ -718,14 +810,17 @@ function syntheticManifest(
 }
 
 async function registerSyntheticManifests(issueId: string, actorId: string): Promise<void> {
-  const manifests = [
-    syntheticManifest('payer-notice', 'payer-notice-v1', '1', baseInput.notices[0] as unknown as Record<string, unknown>),
-    syntheticManifest('local-procedure', 'local-procedure-v1', '1', { name: 'Payer correction verification procedure', version: 1 }),
-    syntheticManifest('independent-inventory', 'submitted-claims-v1', '1', { lineIds: baseInput.inventory.map((item) => item.lineId) }),
-    syntheticManifest('payment-basis', 'payment-basis-v1', '1', { expectedNetCents: 10_000, basis: 'Synthetic approved rule' }),
-    syntheticManifest('remittance-batch', 'original-era-v1', '1', { eventIds: baseInput.events.map((item) => item.eventId) }),
+  const sources: Array<{ manifest: SourceManifest; content: Record<string, unknown> }> = [
+    { content: baseInput.notices[0] as unknown as Record<string, unknown>, manifest: syntheticManifest('payer-notice', 'payer-notice-v1', '1', baseInput.notices[0] as unknown as Record<string, unknown>) },
+    { content: { name: 'Payer correction verification procedure', version: 1 }, manifest: syntheticManifest('local-procedure', 'local-procedure-v1', '1', { name: 'Payer correction verification procedure', version: 1 }) },
+    { content: { lineIds: baseInput.inventory.map((item) => item.lineId) }, manifest: syntheticManifest('independent-inventory', 'submitted-claims-v1', '1', { lineIds: baseInput.inventory.map((item) => item.lineId) }) },
+    { content: { expectedNetCents: 10_000, basis: 'Synthetic approved rule' }, manifest: syntheticManifest('payment-basis', 'payment-basis-v1', '1', { expectedNetCents: 10_000, basis: 'Synthetic approved rule' }) },
+    { content: { eventIds: baseInput.events.map((item) => item.eventId) }, manifest: syntheticManifest('remittance-batch', 'original-era-v1', '1', { eventIds: baseInput.events.map((item) => item.eventId) }) },
   ];
-  for (const manifest of manifests) await registerSourceManifest(issueId, manifest, actorId);
+  for (const source of sources) {
+    await registerSourceManifest(issueId, source.manifest, actorId);
+    await registerSourceDocument(issueId, source.manifest, source.content);
+  }
 }
 
 async function readProjectConfig(projectId: string): Promise<ProjectConfigRow | null> {
@@ -810,6 +905,106 @@ function platformSpikeView(row: StageRunRow | null): PlatformSpikeView | null {
     finding: result?.finding ?? null,
     updatedAt: row.updated_at,
   };
+}
+
+async function readLatestEvidenceAgent(issueId: string): Promise<StageRunRow | null> {
+  const result = await sql.prepare<StageRunRow>(`SELECT stage_run_id, issue_id, revision, stage, status,
+    attempt, terminal_reason, telemetry_json, result_json, updated_at FROM correction_stage_runs
+    WHERE issue_id = ? AND stage = ? ORDER BY updated_at DESC LIMIT 1`).bindParams(issueId, 'evidence').execute();
+  return result.rows[0] ?? null;
+}
+
+async function recordedModelSpendMicrousd(): Promise<number> {
+  const result = await sql.prepare<StageTelemetryRow>(`SELECT telemetry_json FROM correction_stage_runs
+    WHERE stage IN (?, ?) AND status IN (?, ?, ?)`).bindParams(
+    'platform-spike', 'evidence', 'completed', 'model-complete', 'superseded',
+  ).execute();
+  return result.rows.reduce((total, row) => {
+    const telemetry = parseObject(row.telemetry_json);
+    const usage = telemetry.usage && typeof telemetry.usage === 'object'
+      ? telemetry.usage as Record<string, unknown>
+      : {};
+    return total + (finiteNumber(usage.estimatedCostMicrousd) ?? 0);
+  }, 0);
+}
+
+function parseEvidencePack(value: string | null): EvidencePack | null {
+  if (!value) return null;
+  try { return EvidencePackSchema.parse(JSON.parse(value) as unknown); } catch { return null; }
+}
+
+function evidenceAgentView(row: StageRunRow | null): EvidenceAgentView | null {
+  if (!row) return null;
+  const telemetry = parseObject(row.telemetry_json);
+  const usage = telemetry.usage && typeof telemetry.usage === 'object' ? telemetry.usage as Record<string, unknown> : {};
+  return {
+    runId: row.stage_run_id,
+    revision: row.revision,
+    status: row.status,
+    attempt: row.attempt,
+    terminalReason: row.terminal_reason,
+    model: typeof telemetry.model === 'string' ? telemetry.model : null,
+    promptVersion: typeof telemetry.promptVersion === 'string' ? telemetry.promptVersion : EVIDENCE_AGENT_PROMPT_VERSION,
+    inputTokens: finiteNumber(usage.inputTokens),
+    outputTokens: finiteNumber(usage.outputTokens),
+    estimatedCostMicrousd: usage.estimatedCostMicrousd === null ? null : finiteNumber(usage.estimatedCostMicrousd),
+    durationMs: finiteNumber(telemetry.durationMs),
+    toolCalls: finiteNumber(telemetry.toolCalls),
+    pack: parseEvidencePack(row.result_json),
+    updatedAt: row.updated_at,
+  };
+}
+
+function sourceTitle(manifest: SourceManifest): string {
+  if (manifest.sourceKind === 'payer-notice') return 'Payer correction notice';
+  if (manifest.sourceKind === 'local-procedure') return 'Local verification procedure';
+  if (manifest.sourceKind === 'independent-inventory') return 'Submitted claims inventory';
+  if (manifest.sourceKind === 'payment-basis') return 'Expected payment basis';
+  return 'Payment activity batch';
+}
+
+async function evidenceCatalog(issueId: string, role: AppRole): Promise<EvidenceSourceDescriptor[]> {
+  const manifests = activeSourceManifests(await readSourceManifests(issueId));
+  return manifests.map((manifest) => ({
+    sourceId: manifest.sourceId,
+    sourceVersion: manifest.sourceVersion,
+    sourceKind: manifest.sourceKind,
+    title: sourceTitle(manifest),
+    visibility: manifest.visibility,
+    permitted: canReadSourceVisibility(role, manifest.visibility),
+    closureCritical: manifest.sourceKind !== 'local-procedure',
+    supersedesSourceId: manifest.supersedesSourceId,
+    relevanceHints: [manifest.provenance, manifest.effectiveFrom && manifest.effectiveThrough
+      ? `Effective ${manifest.effectiveFrom} through ${manifest.effectiveThrough}` : 'No effective date range'],
+  }));
+}
+
+async function enqueueEvidenceAgent(row: Pick<StageRunRow, 'stage_run_id' | 'issue_id' | 'revision'>): Promise<string> {
+  const { jobId } = await evidenceAgentQueue.push({
+    body: { stageRunId: row.stage_run_id, issueId: row.issue_id, revision: row.revision },
+    concurrency: { key: `evidence-agent:${row.issue_id}`, limit: 1 },
+  });
+  return jobId;
+}
+
+async function recoverEvidenceAgentDispatch(): Promise<void> {
+  const result = await sql.prepare<StageRunRow>(`SELECT stage_run_id, issue_id, revision, stage, status,
+    attempt, terminal_reason, telemetry_json, result_json, updated_at FROM correction_stage_runs
+    WHERE stage = ? AND status IN (?, ?) ORDER BY updated_at ASC LIMIT 25`)
+    .bindParams('evidence', 'queued', 'running').execute();
+  const now = Date.now();
+  for (const row of result.rows) {
+    if (row.status === 'running') {
+      const updated = Date.parse(row.updated_at);
+      if (Number.isFinite(updated) && now - updated < 5 * 60_000) continue;
+      const released = await sql.prepare<UpdateQueryResponse>(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ?
+        WHERE stage_run_id = ? AND status = ?`).bindParams(
+        'queued', 'recovered-stale-lease', new Date().toISOString(), row.stage_run_id, 'running',
+      ).execute();
+      if (released.rows.affectedRows !== 1) continue;
+    }
+    await enqueueEvidenceAgent(row);
+  }
 }
 
 async function enqueuePlatformSpike(row: Pick<StageRunRow, 'stage_run_id' | 'issue_id' | 'revision'>, phase: 'execute' | 'resume'): Promise<string> {
@@ -1151,6 +1346,149 @@ export async function runPlatformSpikeWorker(event: AsyncEvent<PlatformSpikeEven
   }
 }
 
+export async function runEvidenceAgentWorker(event: AsyncEvent<EvidenceAgentEventBody>): Promise<void> {
+  await runMigration();
+  const body = event.body;
+  if (!body || typeof body.stageRunId !== 'string' || typeof body.issueId !== 'string' || !Number.isInteger(body.revision)) return;
+  const row = await readStageRun(body.stageRunId);
+  if (!row || row.issue_id !== body.issueId || row.revision !== body.revision || row.stage !== 'evidence') return;
+  if (row.status === 'completed' || row.status === 'failed' || row.status === 'superseded') return;
+  if (process.env.PCR_ENABLE_EVIDENCE_AGENT !== 'true') {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'feature-disabled', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+  if (!process.env.OPENAI_API_KEY) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'missing-openai-key', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+
+  const currentCase = await readCase(row.issue_id);
+  if (!currentCase || currentCase.revision !== row.revision) {
+    await sql.prepare(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ?
+      WHERE stage_run_id = ? AND status NOT IN (?, ?, ?)`).bindParams(
+      'superseded', 'stale-revision', new Date().toISOString(), row.stage_run_id, 'completed', 'failed', 'superseded',
+    ).execute();
+    return;
+  }
+  if (row.attempt >= 3) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'attempt-budget-exhausted', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+
+  const queuedTelemetry = parseObject(row.telemetry_json);
+  const queuedBy = typeof queuedTelemetry.queuedBy === 'string' ? queuedTelemetry.queuedBy : '';
+  const currentRole = queuedBy ? await readRole(queuedBy) : 'viewer';
+  if (!can(currentRole, 'run-evidence-agent')) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'authorization-revoked', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+
+  const attempt = row.attempt + 1;
+  const startedAt = Date.now();
+  const claimed = await sql.prepare<UpdateQueryResponse>(`UPDATE correction_stage_runs SET status = ?, attempt = ?, updated_at = ?
+    WHERE stage_run_id = ? AND status = ?`).bindParams(
+    'running', attempt, new Date(startedAt).toISOString(), row.stage_run_id, 'queued',
+  ).execute();
+  if (claimed.rows.affectedRows !== 1) return;
+
+  const model = process.env.PCR_OPENAI_MODEL || EVIDENCE_AGENT_MODEL;
+  try {
+    const catalog = await evidenceCatalog(row.issue_id, currentRole);
+    const catalogById = new Map(catalog.map((source) => [source.sourceId, source]));
+    const runtime = openAiEvidenceRuntime(process.env.OPENAI_API_KEY || '', async (sourceId, sourceVersion) => {
+      const descriptor = catalogById.get(sourceId);
+      if (!descriptor || !descriptor.permitted || descriptor.sourceVersion !== sourceVersion) {
+        throw new Error('The requested source version is not authorized for this run.');
+      }
+      const document = await readSourceDocument(row.issue_id, sourceId, sourceVersion);
+      if (!document) throw new Error('The registered source document is unavailable.');
+      let parsed: unknown;
+      try { parsed = JSON.parse(document.content_json) as unknown; } catch { throw new Error('The registered source document is invalid.'); }
+      if (contentHash(parsed) !== document.content_hash) throw new Error('The registered source document failed its content check.');
+      const manifest = (await readSourceManifests(row.issue_id)).find((item) => item.sourceId === sourceId && item.sourceVersion === sourceVersion);
+      if (!manifest || manifest.contentHash !== document.content_hash) throw new Error('The source document no longer matches its manifest.');
+      return { sourceId, sourceVersion, content: JSON.stringify(parsed) };
+    }, row.stage_run_id, model);
+    const pack = await runEvidenceAgent({
+      caseId: `JIRA-${row.issue_id}`,
+      revision: row.revision,
+      catalog,
+      isRevisionCurrent: async () => {
+        const latest = await readCase(row.issue_id);
+        return latest?.revision === row.revision && can(await readRole(queuedBy), 'run-evidence-agent');
+      },
+    }, runtime.dependencies);
+    const usage = runtime.getTelemetry();
+    if (usage.estimatedCostMicrousd !== null && usage.estimatedCostMicrousd > 500_000) {
+      throw new Error('Evidence agent exceeded the per-revision cost ceiling.');
+    }
+    const latestCase = await readCase(row.issue_id);
+    const publishRole = await readRole(queuedBy);
+    if (latestCase?.revision !== row.revision || !can(publishRole, 'run-evidence-agent')) {
+      await sql.prepare(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, telemetry_json = ?,
+        result_json = NULL, updated_at = ? WHERE stage_run_id = ? AND status = ?`).bindParams(
+        'superseded', 'stale-revision', JSON.stringify({
+          promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+          model: usage.model,
+          usage,
+          durationMs: Date.now() - startedAt,
+          responseStored: false,
+        }), new Date().toISOString(), row.stage_run_id, 'running',
+      ).execute();
+      return;
+    }
+    const status: StageRunRow['status'] = pack.terminalReason === 'stale-revision' ? 'superseded' : 'completed';
+    const telemetry = {
+      promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+      model: usage.model,
+      usage,
+      durationMs: Date.now() - startedAt,
+      toolCalls: pack.observability.toolCalls,
+      modelCalls: pack.observability.modelCalls,
+      coverageComplete: pack.coverage.complete,
+      responseStored: true,
+    };
+    const completed = await sql.prepare<UpdateQueryResponse>(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?,
+      telemetry_json = ?, result_json = ?, updated_at = ? WHERE stage_run_id = ? AND status = ? AND revision = ?`).bindParams(
+      status, pack.terminalReason, JSON.stringify(telemetry), JSON.stringify(pack), new Date().toISOString(),
+      row.stage_run_id, 'running', row.revision,
+    ).execute();
+    if (completed.rows.affectedRows === 1) {
+      await appendAudit(row.issue_id, row.revision, status === 'completed' ? 'evidence-agent-completed' : 'evidence-agent-superseded', 'system-worker', {
+        stageRunId: row.stage_run_id,
+        terminalReason: pack.terminalReason,
+        coverageComplete: pack.coverage.complete,
+        searchedSourceIds: pack.searchedSources.map((source) => source.sourceId),
+        deniedSourceIds: pack.accessDenials.map((source) => source.sourceId),
+        modelCalls: pack.observability.modelCalls,
+        toolCalls: pack.observability.toolCalls,
+        estimatedCostMicrousd: usage.estimatedCostMicrousd,
+      }, `evidence-agent:${row.stage_run_id}:${status}`);
+    }
+  } catch (error: unknown) {
+    const classified = classifyPlatformSpikeFailure(error);
+    const configurationFailure = error instanceof Error && /authoriz|permission|source document|manifest|cost ceiling/i.test(error.message);
+    const failure = configurationFailure ? 'configuration' : classified;
+    const nextStatus: StageRunRow['status'] = nextPlatformSpikeFailureStatus(failure, attempt);
+    const telemetry = {
+      promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+      model,
+      durationMs: Date.now() - startedAt,
+      failure,
+      retryable: nextStatus === 'queued',
+    };
+    await sql.prepare(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, telemetry_json = ?, updated_at = ?
+      WHERE stage_run_id = ? AND status = ?`).bindParams(
+      nextStatus, failure, JSON.stringify(telemetry), new Date().toISOString(), row.stage_run_id, 'running',
+    ).execute();
+    if (nextStatus === 'queued') throw new Error(`Evidence agent requested a safe retry after ${failure}.`);
+  }
+}
+
 const resolver = new Resolver();
 
 resolver.define('startPlatformSpike', async ({ context }) => {
@@ -1195,6 +1533,72 @@ resolver.define('startPlatformSpike', async ({ context }) => {
   return platformSpikeView(stageRun);
 });
 
+resolver.define('startEvidenceAgent', async ({ context }) => {
+  const actor = await authorize(context as ResolverContext, 'run-evidence-agent');
+  if (process.env.PCR_ENABLE_EVIDENCE_AGENT !== 'true') {
+    throw new Error('The Evidence agent is disabled in this environment.');
+  }
+  if (!process.env.OPENAI_API_KEY) throw new Error('The encrypted OpenAI API key is not configured in Forge.');
+  const row = await readCase(actor.issueId);
+  if (!row) throw new Error('Initialize the case before starting the Evidence agent.');
+  const intake = await readLatestIntakeEvent(actor.issueId);
+  if (intake?.outcome === 'awaiting-inputs') {
+    throw new Error('Required case inputs are still missing. Complete intake before starting evidence review.');
+  }
+  // Existing synthetic demo cases predate the version-bound document table.
+  // Backfill their already-registered fixtures before evaluating the catalog.
+  await registerSyntheticManifests(actor.issueId, actor.accountId);
+  const catalog = await evidenceCatalog(actor.issueId, actor.role);
+  if (!catalog.length || catalog.some((source) => source.closureCritical && !source.permitted)) {
+    throw new Error('The current role cannot access every required evidence source.');
+  }
+  const recordedSpend = await recordedModelSpendMicrousd();
+  if (recordedSpend + 500_000 > 100_000_000) {
+    throw new Error('The project model-cost ceiling would be exceeded. No model call was started.');
+  }
+
+  const model = process.env.PCR_OPENAI_MODEL || EVIDENCE_AGENT_MODEL;
+  const stageRunId = contentHash({
+    issueId: actor.issueId,
+    revision: row.revision,
+    stage: 'evidence',
+    promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+    model,
+  });
+  const now = new Date().toISOString();
+  const initialTelemetry = JSON.stringify({
+    promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+    model,
+    queuedBy: actor.accountId,
+    queuedRole: actor.role,
+    queuedAt: now,
+    recordedProjectSpendMicrousd: recordedSpend,
+    limits: {
+      modelCalls: EVIDENCE_AGENT_MAX_MODEL_CALLS,
+      toolCalls: EVIDENCE_AGENT_MAX_TOOL_CALLS,
+      perRevisionCostMicrousd: 500_000,
+      projectCostMicrousd: 100_000_000,
+    },
+  });
+  await sql.prepare(`INSERT IGNORE INTO correction_stage_runs
+    (stage_run_id, issue_id, revision, stage, status, attempt, terminal_reason, telemetry_json, result_json, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)`).bindParams(
+    stageRunId, actor.issueId, row.revision, 'evidence', 'queued', 0, initialTelemetry, now,
+  ).execute();
+  let stageRun = await readStageRun(stageRunId);
+  if (!stageRun) throw new Error('The Evidence agent run could not be registered.');
+  if (stageRun.status === 'failed') {
+    await sql.prepare(`UPDATE correction_stage_runs SET status = ?, attempt = 0, terminal_reason = NULL,
+      telemetry_json = ?, result_json = NULL, updated_at = ? WHERE stage_run_id = ? AND status = ?`).bindParams(
+      'queued', initialTelemetry, now, stageRunId, 'failed',
+    ).execute();
+    stageRun = await readStageRun(stageRunId);
+    if (!stageRun) throw new Error('The Evidence agent retry could not be registered.');
+  }
+  if (stageRun.status === 'queued') await enqueueEvidenceAgent(stageRun);
+  return evidenceAgentView(stageRun);
+});
+
 resolver.define('getCase', async ({ context }) => {
   const actor = await authorize(context as ResolverContext, 'read');
   const row = await readCase(actor.issueId);
@@ -1216,6 +1620,7 @@ resolver.define('getCase', async ({ context }) => {
       occurredAt: latestIntake.occurred_at,
     } : null,
     platformSpike: platformSpikeView(await readLatestPlatformSpike(actor.issueId)),
+    evidenceAgent: evidenceAgentView(await readLatestEvidenceAgent(actor.issueId)),
     automationSetup: {
       project,
       enabled: projectConfig?.enabled === 1,
@@ -1226,6 +1631,7 @@ resolver.define('getCase', async ({ context }) => {
     development: {
       recoveryTestEnabled: process.env.PCR_ENABLE_RECOVERY_TEST === 'true',
       platformSpikeEnabled: process.env.PCR_ENABLE_PLATFORM_SPIKE === 'true',
+      evidenceAgentEnabled: process.env.PCR_ENABLE_EVIDENCE_AGENT === 'true',
       openAiConfigured: Boolean(process.env.OPENAI_API_KEY),
     },
   };

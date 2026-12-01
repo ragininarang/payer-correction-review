@@ -117,6 +117,19 @@ export interface EvidenceAgentDependencies {
   analyze: (documents: readonly EvidenceSourceDocument[]) => Promise<EvidenceAnalysis>;
 }
 
+export interface EvidenceModelTelemetry {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostMicrousd: number | null;
+}
+
+export interface OpenAiEvidenceRuntime {
+  dependencies: EvidenceAgentDependencies;
+  getTelemetry: () => EvidenceModelTelemetry;
+}
+
 function unique(values: readonly string[]): string[] {
   return [...new Set(values)];
 }
@@ -262,15 +275,21 @@ function publicCatalog(catalog: readonly EvidenceSourceDescriptor[]): object[] {
   }));
 }
 
-export function openAiEvidenceDependencies(
+function estimateEvidenceCostMicrousd(model: string, inputTokens: number, outputTokens: number): number | null {
+  if (model !== EVIDENCE_AGENT_MODEL) return null;
+  return Math.ceil((inputTokens * 0.1) + (outputTokens * 0.5));
+}
+
+export function openAiEvidenceRuntime(
   apiKey: string,
   readSource: EvidenceAgentDependencies['readSource'],
   idempotencyKey: string,
   model = EVIDENCE_AGENT_MODEL,
-): EvidenceAgentDependencies {
+): OpenAiEvidenceRuntime {
   if (!apiKey) throw new Error('OpenAI API key configuration is missing.');
   const client = new OpenAI({ apiKey, timeout: EVIDENCE_AGENT_TIMEOUT_MS, maxRetries: 0 });
-  return {
+  const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const dependencies: EvidenceAgentDependencies = {
     readSource,
     plan: async (catalog) => {
       const response = await client.responses.parse({
@@ -280,6 +299,9 @@ export function openAiEvidenceDependencies(
         text: { format: zodTextFormat(EvidencePlanSchema, 'evidence_search_plan') },
       }, { idempotencyKey: `${idempotencyKey}:plan` });
       if (response.status !== 'completed' || !response.output_parsed) throw new Error('Evidence planning response was incomplete.');
+      usage.inputTokens += response.usage?.input_tokens ?? 0;
+      usage.outputTokens += response.usage?.output_tokens ?? 0;
+      usage.totalTokens += response.usage?.total_tokens ?? 0;
       return EvidencePlanSchema.parse(response.output_parsed);
     },
     analyze: async (documents) => {
@@ -290,7 +312,27 @@ export function openAiEvidenceDependencies(
         text: { format: zodTextFormat(EvidenceAnalysisSchema, 'evidence_analysis') },
       }, { idempotencyKey: `${idempotencyKey}:analyze` });
       if (response.status !== 'completed' || !response.output_parsed) throw new Error('Evidence analysis response was incomplete.');
+      usage.inputTokens += response.usage?.input_tokens ?? 0;
+      usage.outputTokens += response.usage?.output_tokens ?? 0;
+      usage.totalTokens += response.usage?.total_tokens ?? 0;
       return EvidenceAnalysisSchema.parse(response.output_parsed);
     },
   };
+  return {
+    dependencies,
+    getTelemetry: () => ({
+      model,
+      ...usage,
+      estimatedCostMicrousd: estimateEvidenceCostMicrousd(model, usage.inputTokens, usage.outputTokens),
+    }),
+  };
+}
+
+export function openAiEvidenceDependencies(
+  apiKey: string,
+  readSource: EvidenceAgentDependencies['readSource'],
+  idempotencyKey: string,
+  model = EVIDENCE_AGENT_MODEL,
+): EvidenceAgentDependencies {
+  return openAiEvidenceRuntime(apiKey, readSource, idempotencyKey, model).dependencies;
 }

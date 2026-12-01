@@ -14,6 +14,9 @@ modules:
     - key: platform-spike-worker
       handler: forge/index.runPlatformSpikeWorker
       timeoutSeconds: 120
+    - key: evidence-agent-worker
+      handler: forge/index.runEvidenceAgentWorker
+      timeoutSeconds: 120
     - key: intake-trigger-fn
       handler: forge/index.handleIssueUpdated
   trigger:
@@ -27,6 +30,9 @@ modules:
     - key: platform-spike-consumer
       queue: platform-spike-queue
       function: platform-spike-worker
+    - key: evidence-agent-consumer
+      queue: evidence-agent-queue
+      function: evidence-agent-worker
   scheduledTrigger:
     - key: sql-schema-check
       function: sql-migration

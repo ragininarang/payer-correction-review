@@ -1,4 +1,5 @@
 import type { CorrectionProof } from './types';
+import type { SourceVisibility } from './intake';
 
 export type AppRole = 'viewer' | 'analyst' | 'supervisor' | 'operator';
 export type WorkflowCommand =
@@ -13,7 +14,8 @@ export type WorkflowCommand =
   | 'manage-configuration'
   | 'register-source'
   | 'test-recovery'
-  | 'run-platform-spike';
+  | 'run-platform-spike'
+  | 'run-evidence-agent';
 
 export type ApprovalStatus = 'unapproved' | 'approved' | 'invalidated';
 export type ProjectionStatus = 'not-requested' | 'pending' | 'synced' | 'failed' | 'conflicted';
@@ -21,8 +23,8 @@ export type ProjectionStatus = 'not-requested' | 'pending' | 'synced' | 'failed'
 const grants: Record<AppRole, readonly WorkflowCommand[]> = {
   viewer: ['read'],
   analyst: ['read', 'initialize', 'record-evidence', 'record-follow-up', 'challenge', 'register-source'],
-  supervisor: ['read', 'initialize', 'record-evidence', 'record-follow-up', 'challenge', 'approve', 'reset', 'register-source', 'test-recovery', 'run-platform-spike'],
-  operator: ['read', 'initialize', 'record-evidence', 'challenge', 'reset', 'manage-roles', 'manage-configuration', 'register-source', 'test-recovery', 'run-platform-spike'],
+  supervisor: ['read', 'initialize', 'record-evidence', 'record-follow-up', 'challenge', 'approve', 'reset', 'register-source', 'test-recovery', 'run-platform-spike', 'run-evidence-agent'],
+  operator: ['read', 'initialize', 'record-evidence', 'challenge', 'reset', 'manage-roles', 'manage-configuration', 'register-source', 'test-recovery', 'run-platform-spike', 'run-evidence-agent'],
 };
 
 export function can(role: AppRole, command: WorkflowCommand): boolean {
@@ -31,6 +33,12 @@ export function can(role: AppRole, command: WorkflowCommand): boolean {
 
 export function requireCommand(role: AppRole, command: WorkflowCommand): void {
   if (!can(role, command)) throw new Error(`The ${role} role cannot perform ${command}.`);
+}
+
+export function canReadSourceVisibility(role: AppRole, visibility: SourceVisibility): boolean {
+  if (visibility === 'case-team') return role === 'analyst' || role === 'supervisor' || role === 'operator';
+  if (visibility === 'billing-supervisors') return role === 'supervisor' || role === 'operator';
+  return role === 'operator';
 }
 
 export function requireExpectedRevision(actualRevision: number, expectedRevision: unknown): void {
