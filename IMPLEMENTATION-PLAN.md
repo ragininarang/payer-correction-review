@@ -1,6 +1,6 @@
 # Payer Correction Review — build implementation plan
 
-**Status:** implementation in progress. Gates 1–4 are complete. Phase 4 is deployed in Forge version 4.7.0, passed live verification in the purpose-configured `PCR` JSM project and passed its December 1 regression audit. Phase 5 now has the typed, read-only Evidence-agent contract, Forge async worker adapter, role/source authorization, deterministic safety suite, UI status/control and eight-case Evidence oracle. It remains disabled pending deployed evaluation. Local checks, Forge lint and 49 tests pass. See the [Phase 4 verification record](docs/verification/phase4-intake-and-source-manifests.md) and [Evidence-agent contract record](docs/verification/phase5-evidence-agent-contract.md). Follow [binding decisions](DECISIONS.md), [requirements](PRD.md), [system design](SYSTEM-DESIGN.md), and [evaluation plan](EVALUATION-PLAN.md). Work does not advance past a gate until its evidence is recorded.
+**Status:** implementation in progress. Gates 1–4 are complete. Phase 4 is deployed and verified in the purpose-configured `PCR` JSM project. Phase 5 Evidence implementation is deployed, but its December 1 eight-case safety run passed only 4/8 cases. The role and evaluation runner are disabled; remediation and baseline comparison are required before Scope-agent implementation. Forge version 4.15.0 retains the failed suite for audit without permitting a new run. Local checks, Forge lint and 49 tests pass. See the [Phase 4 verification record](docs/verification/phase4-intake-and-source-manifests.md) and [Evidence-agent verification record](docs/verification/phase5-evidence-agent-contract.md). Follow [binding decisions](DECISIONS.md), [requirements](PRD.md), [system design](SYSTEM-DESIGN.md), and [evaluation plan](EVALUATION-PLAN.md). Work does not advance past a gate until its evidence is recorded.
 
 ## MVP definition
 
@@ -103,6 +103,8 @@ Implement in this order because each role has a separately testable output:
 Each role receives role-specific read tools only. The controller owns persistence and writes. Enable a role in the main journey only after its oracle gate in `EVALUATION-PLAN.md` passes.
 
 **Gate 5:** four-role pipeline outperforms or materially de-risks the single-agent baseline on its predeclared measures. Merge Evidence and Scope if their separation does not improve retrieval coverage, citation accuracy or permission isolation enough to justify latency/cost.
+
+**Current Gate 5 evidence:** Evidence retrieval and access isolation passed, but contradiction/citation behavior failed four predeclared cases. Stop here. Adjudicate labels and scorer semantics, run the deterministic and one-agent baselines, and require an 8/8 Evidence safety pass before implementing Scope.
 
 ## Phase 6 — user journey and Atlassian surfaces
 

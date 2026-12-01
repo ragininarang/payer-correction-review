@@ -17,6 +17,9 @@ modules:
     - key: evidence-agent-worker
       handler: forge/index.runEvidenceAgentWorker
       timeoutSeconds: 120
+    - key: evidence-eval-worker
+      handler: forge/index.runEvidenceEvaluationWorker
+      timeoutSeconds: 120
     - key: intake-trigger-fn
       handler: forge/index.handleIssueUpdated
   trigger:
@@ -33,6 +36,9 @@ modules:
     - key: evidence-agent-consumer
       queue: evidence-agent-queue
       function: evidence-agent-worker
+    - key: evidence-evaluation-consumer
+      queue: evidence-evaluation-queue
+      function: evidence-eval-worker
   scheduledTrigger:
     - key: sql-schema-check
       function: sql-migration

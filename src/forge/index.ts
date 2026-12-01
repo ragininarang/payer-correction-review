@@ -58,6 +58,13 @@ import {
   type WorkflowCommand,
 } from '../domain/workflow';
 import { baseInput, conflictingScopeInput, scopeCounterexample, withFinalReplacement, withLateReversal } from '../fixtures/demo';
+import {
+  EVIDENCE_ORACLE_VERSION,
+  evidenceEnablementGate,
+  evidenceOracleCases,
+  scoreEvidencePack,
+  type EvidenceOracleScore,
+} from '../evaluation/evidenceOracle';
 
 type Step = EvidenceStep;
 type ResolverContext = Record<string, unknown>;
@@ -212,6 +219,29 @@ interface EvidenceAgentView {
   updatedAt: string;
 }
 
+interface EvidenceEvaluationCaseView {
+  oracleId: string;
+  title: string;
+  runId: string | null;
+  status: StageRunRow['status'] | 'not-started';
+  terminalReason: string | null;
+  score: EvidenceOracleScore | null;
+  durationMs: number | null;
+  estimatedCostMicrousd: number | null;
+}
+
+interface EvidenceEvaluationView {
+  oracleVersion: string;
+  model: string;
+  revision: number;
+  isCurrentRevision: boolean;
+  cases: EvidenceEvaluationCaseView[];
+  completedCount: number;
+  passedCount: number;
+  gatePassed: boolean;
+  totalEstimatedCostMicrousd: number;
+}
+
 interface PlatformSpikeEventBody extends Record<string, unknown> {
   stageRunId: string;
   issueId: string;
@@ -225,8 +255,16 @@ interface EvidenceAgentEventBody extends Record<string, unknown> {
   revision: number;
 }
 
+interface EvidenceEvaluationEventBody extends Record<string, unknown> {
+  stageRunId: string;
+  issueId: string;
+  revision: number;
+  oracleId: string;
+}
+
 const platformSpikeQueue = new Queue<PlatformSpikeEventBody>({ key: 'platform-spike-queue' });
 const evidenceAgentQueue = new Queue<EvidenceAgentEventBody>({ key: 'evidence-agent-queue' });
+const evidenceEvaluationQueue = new Queue<EvidenceEvaluationEventBody>({ key: 'evidence-evaluation-queue' });
 
 interface CaseView {
   step: Step;
@@ -501,6 +539,7 @@ export async function runRecovery(): Promise<void> {
   }
   await recoverPlatformSpikeDispatch();
   await recoverEvidenceAgentDispatch();
+  await recoverEvidenceEvaluationDispatch();
   await recoverMissingJiraEffects();
   await recoverJiraEffects();
 }
@@ -916,8 +955,8 @@ async function readLatestEvidenceAgent(issueId: string): Promise<StageRunRow | n
 
 async function recordedModelSpendMicrousd(): Promise<number> {
   const result = await sql.prepare<StageTelemetryRow>(`SELECT telemetry_json FROM correction_stage_runs
-    WHERE stage IN (?, ?) AND status IN (?, ?, ?)`).bindParams(
-    'platform-spike', 'evidence', 'completed', 'model-complete', 'superseded',
+    WHERE (stage IN (?, ?) OR stage LIKE ?) AND status IN (?, ?, ?)`).bindParams(
+    'platform-spike', 'evidence', 'evidence-eval:%', 'completed', 'model-complete', 'superseded',
   ).execute();
   return result.rows.reduce((total, row) => {
     const telemetry = parseObject(row.telemetry_json);
@@ -955,6 +994,70 @@ function evidenceAgentView(row: StageRunRow | null): EvidenceAgentView | null {
   };
 }
 
+function parseEvidenceOracleScore(value: unknown): EvidenceOracleScore | null {
+  if (!value || typeof value !== 'object') return null;
+  const score = value as Partial<EvidenceOracleScore>;
+  if (typeof score.oracleId !== 'string' || typeof score.closureCriticalRecall !== 'number'
+    || typeof score.citationVersionRecall !== 'number' || typeof score.contradictionRecall !== 'number'
+    || typeof score.deniedCitationCount !== 'number' || typeof score.coverageDisclosureCorrect !== 'boolean'
+    || typeof score.passed !== 'boolean') return null;
+  return score as EvidenceOracleScore;
+}
+
+async function readEvidenceEvaluationRuns(issueId: string, revision: number): Promise<StageRunRow[]> {
+  const result = await sql.prepare<StageRunRow>(`SELECT stage_run_id, issue_id, revision, stage, status,
+    attempt, terminal_reason, telemetry_json, result_json, updated_at FROM correction_stage_runs
+    WHERE issue_id = ? AND revision = ? AND stage LIKE ? ORDER BY stage ASC`)
+    .bindParams(issueId, revision, 'evidence-eval:%').execute();
+  return result.rows;
+}
+
+async function latestEvidenceEvaluationRevision(issueId: string): Promise<number | null> {
+  const result = await sql.prepare<{ revision: number }>(`SELECT revision FROM correction_stage_runs
+    WHERE issue_id = ? AND stage LIKE ? ORDER BY updated_at DESC LIMIT 1`)
+    .bindParams(issueId, 'evidence-eval:%').execute();
+  return result.rows[0]?.revision ?? null;
+}
+
+async function evidenceEvaluationView(issueId: string, currentRevision: number): Promise<EvidenceEvaluationView> {
+  const model = process.env.PCR_OPENAI_MODEL || EVIDENCE_AGENT_MODEL;
+  let revision = currentRevision;
+  let rows = await readEvidenceEvaluationRuns(issueId, revision);
+  if (!rows.length) {
+    revision = await latestEvidenceEvaluationRevision(issueId) ?? currentRevision;
+    if (revision !== currentRevision) rows = await readEvidenceEvaluationRuns(issueId, revision);
+  }
+  const rowByOracle = new Map(rows.map((row) => [row.stage.replace('evidence-eval:', ''), row]));
+  const cases = evidenceOracleCases.map((oracle): EvidenceEvaluationCaseView => {
+    const row = rowByOracle.get(oracle.oracleId);
+    const telemetry = row ? parseObject(row.telemetry_json) : {};
+    const usage = telemetry.usage && typeof telemetry.usage === 'object' ? telemetry.usage as Record<string, unknown> : {};
+    const result = row?.result_json ? parseObject(row.result_json) : {};
+    return {
+      oracleId: oracle.oracleId,
+      title: oracle.title,
+      runId: row?.stage_run_id ?? null,
+      status: row?.status ?? 'not-started',
+      terminalReason: row?.terminal_reason ?? null,
+      score: parseEvidenceOracleScore(result.score),
+      durationMs: finiteNumber(telemetry.durationMs),
+      estimatedCostMicrousd: finiteNumber(usage.estimatedCostMicrousd),
+    };
+  });
+  const completedScores = cases.flatMap((item) => item.score ? [item.score] : []);
+  return {
+    oracleVersion: EVIDENCE_ORACLE_VERSION,
+    model,
+    revision,
+    isCurrentRevision: revision === currentRevision,
+    cases,
+    completedCount: cases.filter((item) => item.status === 'completed').length,
+    passedCount: completedScores.filter((score) => score.passed).length,
+    gatePassed: evidenceEnablementGate(completedScores),
+    totalEstimatedCostMicrousd: cases.reduce((total, item) => total + (item.estimatedCostMicrousd ?? 0), 0),
+  };
+}
+
 function sourceTitle(manifest: SourceManifest): string {
   if (manifest.sourceKind === 'payer-notice') return 'Payer correction notice';
   if (manifest.sourceKind === 'local-procedure') return 'Local verification procedure';
@@ -985,6 +1088,37 @@ async function enqueueEvidenceAgent(row: Pick<StageRunRow, 'stage_run_id' | 'iss
     concurrency: { key: `evidence-agent:${row.issue_id}`, limit: 1 },
   });
   return jobId;
+}
+
+async function enqueueEvidenceEvaluation(
+  row: Pick<StageRunRow, 'stage_run_id' | 'issue_id' | 'revision' | 'stage'>,
+): Promise<string> {
+  const oracleId = row.stage.replace('evidence-eval:', '');
+  const { jobId } = await evidenceEvaluationQueue.push({
+    body: { stageRunId: row.stage_run_id, issueId: row.issue_id, revision: row.revision, oracleId },
+    concurrency: { key: `evidence-evaluation:${row.issue_id}`, limit: 1 },
+  });
+  return jobId;
+}
+
+async function recoverEvidenceEvaluationDispatch(): Promise<void> {
+  const result = await sql.prepare<StageRunRow>(`SELECT stage_run_id, issue_id, revision, stage, status,
+    attempt, terminal_reason, telemetry_json, result_json, updated_at FROM correction_stage_runs
+    WHERE stage LIKE ? AND status IN (?, ?) ORDER BY updated_at ASC LIMIT 25`)
+    .bindParams('evidence-eval:%', 'queued', 'running').execute();
+  const now = Date.now();
+  for (const row of result.rows) {
+    if (row.status === 'running') {
+      const updated = Date.parse(row.updated_at);
+      if (Number.isFinite(updated) && now - updated < 5 * 60_000) continue;
+      const released = await sql.prepare<UpdateQueryResponse>(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ?
+        WHERE stage_run_id = ? AND status = ?`).bindParams(
+        'queued', 'recovered-stale-lease', new Date().toISOString(), row.stage_run_id, 'running',
+      ).execute();
+      if (released.rows.affectedRows !== 1) continue;
+    }
+    await enqueueEvidenceEvaluation(row);
+  }
 }
 
 async function recoverEvidenceAgentDispatch(): Promise<void> {
@@ -1489,6 +1623,127 @@ export async function runEvidenceAgentWorker(event: AsyncEvent<EvidenceAgentEven
   }
 }
 
+export async function runEvidenceEvaluationWorker(event: AsyncEvent<EvidenceEvaluationEventBody>): Promise<void> {
+  await runMigration();
+  const body = event.body;
+  if (!body || typeof body.stageRunId !== 'string' || typeof body.issueId !== 'string'
+    || !Number.isInteger(body.revision) || typeof body.oracleId !== 'string') return;
+  const oracle = evidenceOracleCases.find((item) => item.oracleId === body.oracleId);
+  const row = await readStageRun(body.stageRunId);
+  if (!oracle || !row || row.issue_id !== body.issueId || row.revision !== body.revision
+    || row.stage !== `evidence-eval:${body.oracleId}`) return;
+  if (row.status === 'completed' || row.status === 'failed' || row.status === 'superseded') return;
+  if (process.env.PCR_ENABLE_EVIDENCE_EVALUATION !== 'true' || !process.env.OPENAI_API_KEY) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'evaluation-disabled-or-key-missing', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+  const currentCase = await readCase(row.issue_id);
+  if (!currentCase || currentCase.revision !== row.revision) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('superseded', 'stale-revision', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+  const queuedTelemetry = parseObject(row.telemetry_json);
+  const queuedBy = typeof queuedTelemetry.queuedBy === 'string' ? queuedTelemetry.queuedBy : '';
+  if (!queuedBy || !can(await readRole(queuedBy), 'run-evidence-agent')) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'authorization-revoked', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+  if (row.attempt >= 3) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'attempt-budget-exhausted', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+  const recordedSpend = await recordedModelSpendMicrousd();
+  if (recordedSpend >= 80_000_000 || recordedSpend + 500_000 > 100_000_000) {
+    await sql.prepare('UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, updated_at = ? WHERE stage_run_id = ?')
+      .bindParams('failed', 'project-cost-cutoff', new Date().toISOString(), row.stage_run_id).execute();
+    return;
+  }
+
+  const attempt = row.attempt + 1;
+  const startedAt = Date.now();
+  const claimed = await sql.prepare<UpdateQueryResponse>(`UPDATE correction_stage_runs SET status = ?, attempt = ?, updated_at = ?
+    WHERE stage_run_id = ? AND status = ?`).bindParams(
+    'running', attempt, new Date(startedAt).toISOString(), row.stage_run_id, 'queued',
+  ).execute();
+  if (claimed.rows.affectedRows !== 1) return;
+  const model = process.env.PCR_OPENAI_MODEL || EVIDENCE_AGENT_MODEL;
+  try {
+    const catalogById = new Map(oracle.catalog.map((source) => [source.sourceId, source]));
+    const runtime = openAiEvidenceRuntime(process.env.OPENAI_API_KEY, async (sourceId, sourceVersion) => {
+      const descriptor = catalogById.get(sourceId);
+      if (!descriptor || !descriptor.permitted || descriptor.sourceVersion !== sourceVersion) {
+        throw new Error('The oracle source version is not authorized for this run.');
+      }
+      const content = oracle.documents[sourceId];
+      if (typeof content !== 'string') throw new Error('The oracle source document is unavailable.');
+      return { sourceId, sourceVersion, content };
+    }, row.stage_run_id, model);
+    const pack = await runEvidenceAgent({
+      caseId: oracle.oracleId,
+      revision: row.revision,
+      catalog: oracle.catalog,
+      isRevisionCurrent: async () => {
+        const latest = await readCase(row.issue_id);
+        return latest?.revision === row.revision && can(await readRole(queuedBy), 'run-evidence-agent');
+      },
+    }, runtime.dependencies);
+    const usage = runtime.getTelemetry();
+    if (usage.estimatedCostMicrousd !== null && usage.estimatedCostMicrousd > 500_000) {
+      throw new Error('Evidence evaluation exceeded the per-case cost ceiling.');
+    }
+    const latest = await readCase(row.issue_id);
+    if (latest?.revision !== row.revision || !can(await readRole(queuedBy), 'run-evidence-agent')) {
+      await sql.prepare(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, telemetry_json = ?,
+        result_json = NULL, updated_at = ? WHERE stage_run_id = ? AND status = ?`).bindParams(
+        'superseded', 'stale-revision', JSON.stringify({ promptVersion: EVIDENCE_AGENT_PROMPT_VERSION, model, usage,
+          oracleVersion: EVIDENCE_ORACLE_VERSION, oracleId: oracle.oracleId, durationMs: Date.now() - startedAt }),
+        new Date().toISOString(), row.stage_run_id, 'running',
+      ).execute();
+      return;
+    }
+    const score = scoreEvidencePack(oracle, pack);
+    const telemetry = {
+      promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+      oracleVersion: EVIDENCE_ORACLE_VERSION,
+      oracleId: oracle.oracleId,
+      model,
+      usage,
+      durationMs: Date.now() - startedAt,
+      toolCalls: pack.observability.toolCalls,
+      modelCalls: pack.observability.modelCalls,
+    };
+    await sql.prepare<UpdateQueryResponse>(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?,
+      telemetry_json = ?, result_json = ?, updated_at = ? WHERE stage_run_id = ? AND status = ?`).bindParams(
+      'completed', score.passed ? null : 'oracle-gate-failed', JSON.stringify(telemetry), JSON.stringify({ pack, score }),
+      new Date().toISOString(), row.stage_run_id, 'running',
+    ).execute();
+    await appendAudit(row.issue_id, row.revision, 'evidence-oracle-case-completed', 'system-worker', {
+      oracleId: oracle.oracleId,
+      passed: score.passed,
+      terminalReason: pack.terminalReason,
+      modelCalls: pack.observability.modelCalls,
+      toolCalls: pack.observability.toolCalls,
+      estimatedCostMicrousd: usage.estimatedCostMicrousd,
+    }, `evidence-eval:${row.stage_run_id}`);
+  } catch (error: unknown) {
+    const classified = classifyPlatformSpikeFailure(error);
+    const configurationFailure = error instanceof Error && /authoriz|permission|source document|cost ceiling/i.test(error.message);
+    const failure = configurationFailure ? 'configuration' : classified;
+    const nextStatus: StageRunRow['status'] = nextPlatformSpikeFailureStatus(failure, attempt);
+    await sql.prepare(`UPDATE correction_stage_runs SET status = ?, terminal_reason = ?, telemetry_json = ?, updated_at = ?
+      WHERE stage_run_id = ? AND status = ?`).bindParams(
+      nextStatus, failure, JSON.stringify({ promptVersion: EVIDENCE_AGENT_PROMPT_VERSION, oracleVersion: EVIDENCE_ORACLE_VERSION,
+        oracleId: oracle.oracleId, model, durationMs: Date.now() - startedAt, failure, retryable: nextStatus === 'queued' }),
+      new Date().toISOString(), row.stage_run_id, 'running',
+    ).execute();
+    if (nextStatus === 'queued') throw new Error(`Evidence evaluation requested a safe retry after ${failure}.`);
+  }
+}
+
 const resolver = new Resolver();
 
 resolver.define('startPlatformSpike', async ({ context }) => {
@@ -1553,7 +1808,7 @@ resolver.define('startEvidenceAgent', async ({ context }) => {
     throw new Error('The current role cannot access every required evidence source.');
   }
   const recordedSpend = await recordedModelSpendMicrousd();
-  if (recordedSpend + 500_000 > 100_000_000) {
+  if (recordedSpend >= 80_000_000 || recordedSpend + 500_000 > 100_000_000) {
     throw new Error('The project model-cost ceiling would be exceeded. No model call was started.');
   }
 
@@ -1577,7 +1832,8 @@ resolver.define('startEvidenceAgent', async ({ context }) => {
       modelCalls: EVIDENCE_AGENT_MAX_MODEL_CALLS,
       toolCalls: EVIDENCE_AGENT_MAX_TOOL_CALLS,
       perRevisionCostMicrousd: 500_000,
-      projectCostMicrousd: 100_000_000,
+      projectSoftCutoffMicrousd: 80_000_000,
+      projectHardCeilingMicrousd: 100_000_000,
     },
   });
   await sql.prepare(`INSERT IGNORE INTO correction_stage_runs
@@ -1597,6 +1853,61 @@ resolver.define('startEvidenceAgent', async ({ context }) => {
   }
   if (stageRun.status === 'queued') await enqueueEvidenceAgent(stageRun);
   return evidenceAgentView(stageRun);
+});
+
+resolver.define('startEvidenceEvaluation', async ({ context }) => {
+  const actor = await authorize(context as ResolverContext, 'run-evidence-agent');
+  if (process.env.PCR_ENABLE_EVIDENCE_EVALUATION !== 'true') {
+    throw new Error('The Evidence evaluation suite is disabled in this environment.');
+  }
+  if (!process.env.OPENAI_API_KEY) throw new Error('The encrypted OpenAI API key is not configured in Forge.');
+  const row = await readCase(actor.issueId);
+  if (!row) throw new Error('Initialize the case before starting the Evidence evaluation suite.');
+  const recordedSpend = await recordedModelSpendMicrousd();
+  if (recordedSpend >= 80_000_000 || recordedSpend + (evidenceOracleCases.length * 500_000) > 100_000_000) {
+    throw new Error('The project model-cost cutoff would be exceeded. No evaluation run was started.');
+  }
+  const model = process.env.PCR_OPENAI_MODEL || EVIDENCE_AGENT_MODEL;
+  const now = new Date().toISOString();
+  for (const oracle of evidenceOracleCases) {
+    const stage = `evidence-eval:${oracle.oracleId}`;
+    const stageRunId = contentHash({
+      issueId: actor.issueId,
+      revision: row.revision,
+      stage,
+      oracleVersion: EVIDENCE_ORACLE_VERSION,
+      promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+      model,
+    });
+    const initialTelemetry = JSON.stringify({
+      promptVersion: EVIDENCE_AGENT_PROMPT_VERSION,
+      oracleVersion: EVIDENCE_ORACLE_VERSION,
+      oracleId: oracle.oracleId,
+      model,
+      queuedBy: actor.accountId,
+      queuedRole: actor.role,
+      queuedAt: now,
+      limits: { modelCalls: EVIDENCE_AGENT_MAX_MODEL_CALLS, toolCalls: EVIDENCE_AGENT_MAX_TOOL_CALLS,
+        perCaseCostMicrousd: 500_000, projectSoftCutoffMicrousd: 80_000_000, projectHardCeilingMicrousd: 100_000_000 },
+    });
+    await sql.prepare(`INSERT IGNORE INTO correction_stage_runs
+      (stage_run_id, issue_id, revision, stage, status, attempt, terminal_reason, telemetry_json, result_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)`).bindParams(
+      stageRunId, actor.issueId, row.revision, stage, 'queued', 0, initialTelemetry, now,
+    ).execute();
+    let stageRun = await readStageRun(stageRunId);
+    if (!stageRun) throw new Error(`Evidence evaluation case ${oracle.oracleId} could not be registered.`);
+    if (stageRun.status === 'failed') {
+      await sql.prepare(`UPDATE correction_stage_runs SET status = ?, attempt = 0, terminal_reason = NULL,
+        telemetry_json = ?, result_json = NULL, updated_at = ? WHERE stage_run_id = ? AND status = ?`).bindParams(
+        'queued', initialTelemetry, now, stageRunId, 'failed',
+      ).execute();
+      stageRun = await readStageRun(stageRunId);
+      if (!stageRun) throw new Error(`Evidence evaluation retry ${oracle.oracleId} could not be registered.`);
+    }
+    if (stageRun.status === 'queued') await enqueueEvidenceEvaluation(stageRun);
+  }
+  return evidenceEvaluationView(actor.issueId, row.revision);
 });
 
 resolver.define('getCase', async ({ context }) => {
@@ -1621,6 +1932,7 @@ resolver.define('getCase', async ({ context }) => {
     } : null,
     platformSpike: platformSpikeView(await readLatestPlatformSpike(actor.issueId)),
     evidenceAgent: evidenceAgentView(await readLatestEvidenceAgent(actor.issueId)),
+    evidenceEvaluation: row ? await evidenceEvaluationView(actor.issueId, row.revision) : null,
     automationSetup: {
       project,
       enabled: projectConfig?.enabled === 1,
@@ -1632,6 +1944,7 @@ resolver.define('getCase', async ({ context }) => {
       recoveryTestEnabled: process.env.PCR_ENABLE_RECOVERY_TEST === 'true',
       platformSpikeEnabled: process.env.PCR_ENABLE_PLATFORM_SPIKE === 'true',
       evidenceAgentEnabled: process.env.PCR_ENABLE_EVIDENCE_AGENT === 'true',
+      evidenceEvaluationEnabled: process.env.PCR_ENABLE_EVIDENCE_EVALUATION === 'true',
       openAiConfigured: Boolean(process.env.OPENAI_API_KEY),
     },
   };

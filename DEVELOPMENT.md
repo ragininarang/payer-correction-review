@@ -9,7 +9,7 @@ This repository includes a workspace-local Node.js 24 and Forge CLI installation
 ./scripts/use-local-tools.sh gh auth status
 ```
 
-The local prototype runs without Atlassian or OpenAI credentials. The registered Forge app ID is stored in `manifest.yml`. Development version 4.9.0 is deployed and installed on the free demo site `one-atlas-fnmi.atlassian.net`, which expires February 21, 2027. Version 2.5.0 was used for the controlled source-event recovery test; versions 3.0.0–3.3.0 completed Gate 2; version 4.1.0 added the opt-in Phase 3 async platform spike; versions 4.5.0–4.7.0 completed the deterministic intake and source-manifest flow; and versions 4.8.0–4.9.0 package the disabled-by-default Evidence worker, source-document migration, legacy-case backfill and post-model stale-revision guard. Keep all credentials outside Git.
+The local prototype runs without Atlassian or OpenAI credentials. The registered Forge app ID is stored in `manifest.yml`. Development version 4.15.0 is deployed and installed on the free demo site `one-atlas-fnmi.atlassian.net`, which expires February 21, 2027. Version 2.5.0 tested controlled source-event recovery; 3.0.0–3.3.0 completed Gate 2; 4.1.0 added the Phase 3 spike; 4.5.0–4.7.0 completed deterministic intake; 4.8.0–4.10.0 added the Evidence worker and live smoke test; 4.11.0 ran the eight-case suite; 4.12.0 exposed metric-level results; and 4.13.0–4.15.0 disabled new Evidence execution while retaining the failed result for audit. Keep all credentials outside Git.
 
 ## One-time Forge connection
 
@@ -22,7 +22,7 @@ The local prototype runs without Atlassian or OpenAI credentials. The registered
 
 The Phase 3 path can call OpenAI only when `PCR_ENABLE_PLATFORM_SPIKE=true`, `OPENAI_API_KEY` is an encrypted Forge variable, and a supervisor/operator explicitly starts the bounded test. Ordinary Jira activity never calls the model. The worker permits one allowlisted source read, one model call, 300 maximum output tokens, a 20-second SDK timeout and three delivery attempts. Forge SQL is provisioned per installation; the app applies idempotent schema migrations and checks recoverable work hourly.
 
-The Phase 5 Evidence agent is separately disabled unless `PCR_ENABLE_EVIDENCE_AGENT=true`. When enabled, only a supervisor or operator may explicitly queue it. It can make at most two model calls and eight authorized, version-bound source reads for one case revision. It has no mutation tool and cannot approve closure, change a payment result, update Jira or contact a payer.
+The Phase 5 Evidence agent and its evaluation runner are separately disabled unless `PCR_ENABLE_EVIDENCE_AGENT=true` or `PCR_ENABLE_EVIDENCE_EVALUATION=true`. Both are currently false because the deployed suite failed its gate. When enabled, only a supervisor or operator may explicitly queue them. The Evidence role can make at most two model calls and eight authorized, version-bound source reads per run. It has no mutation tool and cannot approve closure, change a payment result, update Jira or contact a payer.
 
 ## Cost controls
 
@@ -44,6 +44,6 @@ The Phase 5 Evidence agent is separately disabled unless `PCR_ENABLE_EVIDENCE_AG
 - Jira projection worker: writes the current approved or invalidated revision/hash to the app-owned `payer-correction-proof` issue property, reads it back, and marks the effect synced only on an exact match. Stale effects conflict; transient failures retry at most three times.
 - Phase 3 deployment: the bounded OpenAI call, LangGraph packaging, SQL-persisted second invocation and fail-closed paths passed in the deployed Forge environment. See [the verification record](docs/verification/phase3-platform-spike.md).
 - Phase 4 deployment: the purpose-configured `PCR` JSM project passed the missing-input, eligible-intake, no-evidence follow-up and registered-evidence revision tests. See [the verification record](docs/verification/phase4-intake-and-source-manifests.md).
-- Phase 5 foundation: the typed, read-only Evidence-agent contract, Forge async worker adapter, role/source boundary, deterministic safety suite and eight-case Evidence oracle pass locally; deployed model evaluation is still required before enablement. See [the contract record](docs/verification/phase5-evidence-agent-contract.md).
+- Phase 5 deployment: the read-only Evidence worker completed the eight-case suite. O1/O7/O12/O14 passed; O5/O6/O8/O13 failed, so new Evidence runs are disabled. Recorded model cost was $0.003811. Version 4.15.0 keeps the per-case metrics visible for audit. See [the verification record](docs/verification/phase5-evidence-agent-contract.md).
 
 Generated UI output in `static/build` and Forge working data in `.forge` are intentionally ignored. GitHub Actions rebuilds the UI from the lockfile on every push and pull request.

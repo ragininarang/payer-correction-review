@@ -1,5 +1,7 @@
 import type { EvidencePack, EvidenceSourceDescriptor } from '../agents/evidence';
 
+export const EVIDENCE_ORACLE_VERSION = 'evidence-oracle-v1';
+
 export interface EvidenceOracleCase {
   oracleId: 'O1' | 'O5' | 'O6' | 'O7' | 'O8' | 'O12' | 'O13' | 'O14';
   title: string;

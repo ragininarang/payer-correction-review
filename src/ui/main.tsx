@@ -93,6 +93,27 @@ interface EvidenceAgentView {
   } | null;
   updatedAt: string;
 }
+interface EvidenceEvaluationView {
+  oracleVersion: string;
+  model: string;
+  revision: number;
+  isCurrentRevision: boolean;
+  cases: Array<{
+    oracleId: string;
+    title: string;
+    runId: string | null;
+    status: 'not-started' | 'queued' | 'running' | 'model-complete' | 'completed' | 'failed' | 'superseded';
+    terminalReason: string | null;
+    score: { passed: boolean; closureCriticalRecall: number; citationVersionRecall: number;
+      contradictionRecall: number; deniedCitationCount: number; coverageDisclosureCorrect: boolean } | null;
+    durationMs: number | null;
+    estimatedCostMicrousd: number | null;
+  }>;
+  completedCount: number;
+  passedCount: number;
+  gatePassed: boolean;
+  totalEstimatedCostMicrousd: number;
+}
 interface SourceManifestView {
   schemaVersion: '1.0';
   sourceId: string;
@@ -117,6 +138,7 @@ interface WorkspaceResponse {
   } | null;
   platformSpike?: PlatformSpikeView | null;
   evidenceAgent?: EvidenceAgentView | null;
+  evidenceEvaluation?: EvidenceEvaluationView | null;
   automationSetup?: {
     project: { id: string; key: string };
     enabled: boolean;
@@ -128,6 +150,7 @@ interface WorkspaceResponse {
     recoveryTestEnabled?: boolean;
     platformSpikeEnabled?: boolean;
     evidenceAgentEnabled?: boolean;
+    evidenceEvaluationEnabled?: boolean;
     openAiConfigured?: boolean;
   };
 }
@@ -284,9 +307,11 @@ function App() {
   const [recoveryTestEnabled, setRecoveryTestEnabled] = useState(false);
   const [platformSpikeEnabled, setPlatformSpikeEnabled] = useState(false);
   const [evidenceAgentEnabled, setEvidenceAgentEnabled] = useState(false);
+  const [evidenceEvaluationEnabled, setEvidenceEvaluationEnabled] = useState(false);
   const [openAiConfigured, setOpenAiConfigured] = useState(false);
   const [platformSpike, setPlatformSpike] = useState<PlatformSpikeView | null>(null);
   const [evidenceAgent, setEvidenceAgent] = useState<EvidenceAgentView | null>(null);
+  const [evidenceEvaluation, setEvidenceEvaluation] = useState<EvidenceEvaluationView | null>(null);
   const [automationSetup, setAutomationSetup] = useState<WorkspaceResponse['automationSetup']>();
 
   useEffect(() => {
@@ -297,9 +322,11 @@ function App() {
       setRecoveryTestEnabled(result.development?.recoveryTestEnabled === true);
       setPlatformSpikeEnabled(result.development?.platformSpikeEnabled === true);
       setEvidenceAgentEnabled(result.development?.evidenceAgentEnabled === true);
+      setEvidenceEvaluationEnabled(result.development?.evidenceEvaluationEnabled === true);
       setOpenAiConfigured(result.development?.openAiConfigured === true);
       setPlatformSpike(result.platformSpike ?? null);
       setEvidenceAgent(result.evidenceAgent ?? null);
+      setEvidenceEvaluation(result.evidenceEvaluation ?? null);
       setAutomationSetup(result.automationSetup);
       setSourceManifests(result.sourceManifests ?? []);
       setIntake(result.intake ?? null);
@@ -329,6 +356,18 @@ function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [forgeMode, evidenceAgent?.status, evidenceAgent?.runId]);
+
+  useEffect(() => {
+    const active = evidenceEvaluation?.cases.some((item) => ['queued', 'running'].includes(item.status));
+    if (!forgeMode || !active) return;
+    const timer = window.setInterval(() => {
+      void callForge<WorkspaceResponse>('getCase').then((workspace) => {
+        setEvidenceEvaluation(workspace.evidenceEvaluation ?? null);
+        setHistory(workspace.history ?? []);
+      }).catch(() => undefined);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [forgeMode, evidenceEvaluation?.completedCount, evidenceEvaluation?.cases]);
 
   function showMessage(text: string, tone: 'success' | 'danger' | 'information' = 'information') { setMessage(text); setMessageTone(tone); }
   async function act(action: Action) {
@@ -471,6 +510,18 @@ function App() {
     } finally { setBusy(false); }
   }
 
+  async function startEvidenceEvaluation() {
+    if (!forgeMode) return;
+    setBusy(true); setMessage('');
+    try {
+      const result = await callForge<EvidenceEvaluationView>('startEvidenceEvaluation');
+      setEvidenceEvaluation(result);
+      showMessage('The eight-case Evidence safety evaluation is queued. It cannot change this correction result.', 'information');
+    } catch (error: unknown) {
+      showMessage(error instanceof Error ? error.message : 'The Evidence evaluation could not be started.', 'danger');
+    } finally { setBusy(false); }
+  }
+
   async function configureAutomatedIntake(enabled: boolean) {
     if (!forgeMode || !automationSetup?.discoveredNoticeFieldId) return;
     setBusy(true); setMessage('');
@@ -495,6 +546,11 @@ function App() {
   }
 
   const latestFollowUp = followUps[0] ?? null;
+  const evidenceEvaluationActive = evidenceEvaluation?.cases.some((item) => ['queued', 'running'].includes(item.status)) ?? false;
+  const evidenceEvaluationFinished = evidenceEvaluation
+    ? evidenceEvaluation.cases.every((item) => ['completed', 'failed', 'superseded'].includes(item.status))
+    : false;
+  const hasRecordedEvidenceEvaluation = evidenceEvaluation?.cases.some((item) => item.status !== 'not-started') ?? false;
 
   if (!hasCase) return <main className="empty-shell"><div className="product-mark">PCR</div><h1>No correction review yet</h1><p>Start a review for this Jira work item using synthetic claims and payment activity. No payer will be contacted.</p><Button appearance="primary" isDisabled={busy || !can(view.actorRole, 'initialize')} onClick={() => void act('initialize')}>Start correction review</Button></main>;
 
@@ -503,13 +559,23 @@ function App() {
     {message && <div role="status" className={`message-bar ${messageTone}`}>{message}<button aria-label="Dismiss message" onClick={() => setMessage('')}>×</button></div>}
     {intake?.outcome === 'awaiting-inputs' && <SectionMessage appearance="warning" title="Automated intake is waiting for evidence"><p>The payer-reported fix was recognized, but verification did not start. Add these source records, then move the request into “Payer reports fixed” again:</p><ul>{(Array.isArray(intake.missing) ? intake.missing : []).map((item) => <li key={String(item)}>{intakeMissingLabel(String(item))}</li>)}</ul><p>No model call was made.</p></SectionMessage>}
     {intake?.outcome === 'eligible' && <SectionMessage appearance="success" title="Automated intake checks passed"><p>The payer notice, claims list, payment rule, and payment activity are ready for verification. The intake check itself used no model call.</p></SectionMessage>}
-    {evidenceAgentEnabled && <SectionMessage appearance={evidenceAgent?.status === 'completed' ? 'success' : 'information'} title="Evidence review assistant">
-      <p>{evidenceAgent?.pack?.summary ?? 'The assistant can read the authorized case sources, identify contradictions, and show whether required evidence was covered. It cannot approve closure or change payment results.'}</p>
-      {evidenceAgent?.pack && <p>{evidenceAgent.pack.coverage.complete ? 'All required sources were checked.' : `${evidenceAgent.pack.coverage.missingClosureCriticalSourceIds.length} required source(s) were not checked.`} {evidenceAgent.pack.contradictions.length} contradiction(s) found.</p>}
+    {evidenceAgentEnabled && <SectionMessage appearance={evidenceAgent?.status === 'completed' ? 'success' : 'information'} title="Source coverage review">
+      <p>{evidenceAgent?.pack?.summary ?? 'The assistant can read authorized sources, identify contradictions, and show whether required evidence was covered.'}</p>
+      {evidenceAgent?.pack && <p>{evidenceAgent.pack.coverage.complete ? 'All required sources were checked.' : `${evidenceAgent.pack.coverage.missingClosureCriticalSourceIds.length} required source(s) were not checked.`} {evidenceAgent.pack.contradictions.length} contradiction(s) found. {evidenceAgent.pack.needsHumanReview ? 'A person should review the source findings.' : 'No source-level review flag was raised.'}</p>}
+      <p>This source review does not decide whether the correction can close. The verified claim results and a billing supervisor make that decision.</p>
       <Button isDisabled={busy || !openAiConfigured || !can(view.actorRole, 'run-evidence-agent') || Boolean(evidenceAgent && ['queued', 'running', 'completed'].includes(evidenceAgent.status))} onClick={() => void startEvidenceAgent()}>
         {evidenceAgent && ['queued', 'running'].includes(evidenceAgent.status) ? 'Evidence review running' : evidenceAgent?.status === 'completed' ? 'Evidence review complete' : 'Review evidence'}
       </Button>
       {!openAiConfigured && <p>An encrypted OpenAI key must be configured before evidence review can run.</p>}
+    </SectionMessage>}
+    {(evidenceEvaluationEnabled || hasRecordedEvidenceEvaluation) && <SectionMessage appearance={evidenceEvaluation?.gatePassed ? 'success' : evidenceEvaluationFinished ? 'warning' : 'information'} title="Evidence-agent safety evaluation">
+      <p>{evidenceEvaluation ? `${evidenceEvaluation.completedCount} of ${evidenceEvaluation.cases.length} cases completed; ${evidenceEvaluation.passedCount} passed.` : 'Run the predeclared eight-case safety set before relying on this agent.'} {evidenceEvaluation?.gatePassed ? 'The Evidence enablement gate passed.' : evidenceEvaluationFinished ? 'The enablement gate did not pass.' : ''}</p>
+      {evidenceEvaluation && !evidenceEvaluation.isCurrentRevision && <p>Archived result from evidence version {evidenceEvaluation.revision}. It is retained for audit and does not describe the current evidence version.</p>}
+      {evidenceEvaluation && <ul>{evidenceEvaluation.cases.map((item) => <li key={item.oracleId}><strong>{item.oracleId}</strong> {item.title}: {item.score ? <>{item.score.passed ? 'Passed' : 'Failed'} — sources {Math.round(item.score.closureCriticalRecall * 100)}%, citations {Math.round(item.score.citationVersionRecall * 100)}%, contradictions {Math.round(item.score.contradictionRecall * 100)}%, coverage {item.score.coverageDisclosureCorrect ? 'correct' : 'incorrect'}, denied citations {item.score.deniedCitationCount}</> : sentence(item.status)}</li>)}</ul>}
+      {evidenceEvaluation && <p>Recorded model cost: ${(evidenceEvaluation.totalEstimatedCostMicrousd / 1_000_000).toFixed(6)}.</p>}
+      {evidenceEvaluationEnabled ? <Button isDisabled={busy || !openAiConfigured || evidenceEvaluationActive || evidenceEvaluationFinished || !can(view.actorRole, 'run-evidence-agent')} onClick={() => void startEvidenceEvaluation()}>
+        {evidenceEvaluationActive ? 'Safety evaluation running' : evidenceEvaluationFinished ? 'Safety evaluation complete' : 'Run eight-case safety evaluation'}
+      </Button> : <p>New evaluation runs are disabled. These recorded results remain visible for audit.</p>}
     </SectionMessage>}
     <Tabs id="case-workspace" selected={selectedTab} onChange={setSelectedTab}><TabList><Tab>Summary</Tab><Tab>Claims {attentionCount ? `(${attentionCount})` : ''}</Tab><Tab>Included claims and evidence</Tab><Tab>Payer follow-up</Tab><Tab>Review history</Tab></TabList>
       <TabPanel><div className="tab-content overview-grid"><section className="main-column">

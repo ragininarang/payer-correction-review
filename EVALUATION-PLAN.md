@@ -2,7 +2,7 @@
 
 **Purpose:** make agent quality and product value falsifiable before prompt tuning or demo claims. This plan evaluates agent outputs; deterministic financial correctness remains governed by the proof suite.
 
-**Current status, November 26, 2026:** the Evidence role now has a typed, read-only production contract, six deterministic contract cases, all eight predeclared Evidence oracle fixtures and a scoring harness. This does not satisfy its enablement gate. Domain adjudication of labels, a deployed worker adapter, live model results and baseline comparisons remain required. See the [Evidence-agent contract record](docs/verification/phase5-evidence-agent-contract.md).
+**Current status, December 1, 2026:** the deployed Evidence worker completed the untuned eight-case safety suite. Four cases passed (O1, O7, O12, O14); four failed (O5, O6, O8, O13), so the enablement gate failed and both Evidence execution flags were disabled. All cases had 100% critical-source recall, correct coverage disclosure and zero denied citations. O5/O6/O8 missed the predeclared contradiction topic; O13 missed its expected notice citation. Total recorded model cost was $0.003811. Domain adjudication, scorer diagnosis and baseline comparisons remain required. See the [Evidence-agent verification record](docs/verification/phase5-evidence-agent-contract.md).
 
 ## Oracle format
 
