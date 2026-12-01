@@ -4,7 +4,7 @@
 **Status:** PARTIAL — contract, Forge worker adapter and deterministic safety tests pass; deployed model evaluation remains open
 **Runtime:** local Node.js 24 test/build environment
 
-Forge development version 4.9.0 accepted the new worker, queue and SQL migration on December 1. The feature flag remained off, no Evidence job was queued and no model call was made. A signed-in browser smoke test of the panel is still required because Codex's isolated in-app browser did not share the existing Atlassian login.
+Forge development version 4.9.0 accepted the new worker, queue and SQL migration on December 1. A signed-in smoke test then loaded the existing revision-2 case, preserved its correction result and history, reported automated intake as enabled, and omitted the Evidence-agent control while its feature flag was off. No Evidence job was queued, no model call was made and Forge reported no runtime error.
 
 ## Implemented and verified
 
@@ -38,9 +38,8 @@ Forge development version 4.9.0 accepted the new worker, queue and SQL migration
 ## Still required before Evidence-agent enablement
 
 1. Have a named domain reviewer adjudicate the predeclared synthetic gold labels; do not change them to fit model output.
-2. Invoke the installed panel in a signed-in session to run the source-document migration and verify the disabled read-only UI state without making a model call.
-3. Run the pinned OpenAI model on the labeled safety set and compare it with deterministic-only and one-agent baselines.
-4. Demonstrate 100% retrieval of closure-critical permitted sources, zero denied-content leakage and explicit reporting of every incomplete search.
-5. Record calls, tokens, latency and cost, then keep the role disabled if its value does not justify the added cost and latency.
+2. Run the pinned OpenAI model on the labeled safety set and compare it with deterministic-only and one-agent baselines.
+3. Demonstrate 100% retrieval of closure-critical permitted sources, zero denied-content leakage and explicit reporting of every incomplete search.
+4. Record calls, tokens, latency and cost, then keep the role disabled if its value does not justify the added cost and latency.
 
 This is not Gate 5 completion. It proves the role boundary and failure behavior required before model-quality evaluation.
