@@ -32,7 +32,7 @@ The Phase 3 path can call OpenAI only when `PCR_ENABLE_PLATFORM_SPIKE=true`, `OP
 
 ## Current verification
 
-- `npm test`: 43 deterministic proof, authorization, evidence-ledger, recovery-contract, Jira-projection, platform-spike, source-manifest, intake, Evidence-agent contract and Evidence-oracle tests.
+- `npm test`: 48 deterministic proof, authorization, evidence-ledger, recovery-contract, Jira-projection, platform-spike, source-manifest, intake, Jira-event boundary, Evidence-agent contract and Evidence-oracle tests.
 - `npm run typecheck`: strict TypeScript contracts.
 - `npm run build`: production Custom UI bundle.
 - `forge lint`: Forge manifest and packaging validation; requires Forge authentication for some checks.

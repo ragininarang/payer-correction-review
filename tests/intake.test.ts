@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   activeSourceManifests,
+  customFieldText,
   evaluateIntakeTransition,
+  intakeStatusChange,
+  shouldProcessJiraUpdatedEvent,
   validateSourceManifest,
   type SourceKind,
   type SourceManifest,
@@ -41,6 +44,25 @@ describe('deterministic intake qualification', () => {
       .toEqual({ outcome: 'ignored', reason: 'not-qualifying-transition' });
   });
 
+  it('accepts only external Jira issue-update events with a status changelog', () => {
+    expect(shouldProcessJiraUpdatedEvent('avi:jira:created:issue', false)).toBe(false);
+    expect(shouldProcessJiraUpdatedEvent('avi:jira:updated:issue', true)).toBe(false);
+    expect(shouldProcessJiraUpdatedEvent('avi:jira:updated:issue', false)).toBe(true);
+    expect(intakeStatusChange({ changelog: { items: [{ field: 'description', fromString: null, toString: 'Updated' }] } })).toBeNull();
+    expect(intakeStatusChange({ changelog: { items: [{ field: ' Status ', fromString: 'Waiting for payer', toString: 'Payer reports fixed' }] } })).toEqual({
+      field: 'Status', from: 'Waiting for payer', to: 'Payer reports fixed',
+    });
+  });
+
+  it('normalizes supported Jira custom-field shapes and rejects ambiguous values', () => {
+    expect(customFieldText('  notice-v1  ')).toBe('notice-v1');
+    expect(customFieldText({ value: 'notice-v2' })).toBe('notice-v2');
+    expect(customFieldText({ id: 'notice-v3' })).toBe('notice-v3');
+    expect(customFieldText({ key: 'notice-v4' })).toBe('notice-v4');
+    expect(customFieldText({ value: '' })).toBeNull();
+    expect(customFieldText(['notice-v1'])).toBeNull();
+  });
+
   it('names every missing input without starting reasoning work', () => {
     const result = evaluateIntakeTransition({
       projectOptedIn: true,
@@ -77,6 +99,42 @@ describe('deterministic intake qualification', () => {
     expect(activeSourceManifests(versions).some((item) => item.sourceId === 'notice-v1')).toBe(false);
     expect(evaluateIntakeTransition({ projectOptedIn: true, changedField: 'status', fromStatus: 'Open', toStatus: 'Payer reports fixed', noticeReference: 'notice-v1', manifests: versions }))
       .toMatchObject({ outcome: 'awaiting-inputs' });
+  });
+
+  it('does not qualify a repeated transition from the target status', () => {
+    expect(evaluateIntakeTransition({
+      projectOptedIn: true,
+      changedField: 'status',
+      fromStatus: 'Payer reports fixed',
+      toStatus: 'Payer reports fixed',
+      noticeReference: 'notice-v1',
+      manifests: completeManifests,
+    })).toEqual({ outcome: 'ignored', reason: 'not-qualifying-transition' });
+  });
+
+  it('fails closed when required sources disagree on payer identity', () => {
+    const conflicting = completeManifests.map((item) => item.sourceKind === 'remittance-batch'
+      ? { ...item, payerId: 'different-payer' } : item);
+    expect(evaluateIntakeTransition({
+      projectOptedIn: true,
+      changedField: 'status',
+      fromStatus: 'Waiting for payer',
+      toStatus: 'Payer reports fixed',
+      noticeReference: 'notice-v1',
+      manifests: conflicting,
+    })).toEqual({ outcome: 'awaiting-inputs', missing: ['Consistent payer identity across required sources'] });
+  });
+
+  it('names each independently required source rather than treating remittances as inventory', () => {
+    const withoutInventory = completeManifests.filter((item) => item.sourceKind !== 'independent-inventory');
+    expect(evaluateIntakeTransition({
+      projectOptedIn: true,
+      changedField: 'status',
+      fromStatus: 'Waiting for payer',
+      toStatus: 'Payer reports fixed',
+      noticeReference: 'notice-v1',
+      manifests: withoutInventory,
+    })).toEqual({ outcome: 'awaiting-inputs', missing: ['independent-inventory'] });
   });
 
   it('requires complete independent inventory and valid source dates', () => {

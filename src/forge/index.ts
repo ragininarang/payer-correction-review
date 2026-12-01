@@ -17,7 +17,10 @@ import { buildProof } from '../domain/proof';
 import { approvedProjection, invalidatedProjection, isMatchingProjection, nextProjectionStatus } from '../domain/projection';
 import type { CorrectionProof, ProofInput } from '../domain/types';
 import {
+  customFieldText,
   evaluateIntakeTransition,
+  intakeStatusChange,
+  shouldProcessJiraUpdatedEvent,
   validateSourceManifest,
   type IntakeDecision,
   type SourceManifest,
@@ -737,40 +740,11 @@ async function readLatestIntakeEvent(issueId: string): Promise<IntakeEventRow | 
   return result.rows[0] ?? null;
 }
 
-function customFieldText(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const object = value as Record<string, unknown>;
-    for (const candidate of [object.value, object.id, object.key]) {
-      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
-    }
-  }
-  return null;
-}
-
 async function fetchNoticeReference(issueId: string, fieldId: string): Promise<string | null> {
   const response = await api.asApp().requestJira(route`/rest/api/3/issue/${issueId}?fields=${fieldId}`);
   if (!response.ok) return null;
   const body = await response.json() as { fields?: Record<string, unknown> };
   return customFieldText(body.fields?.[fieldId]);
-}
-
-function intakeStatusChange(event: JiraIssueUpdatedEvent): { field: string; from: string | null; to: string | null } | null {
-  const changelog = event.changelog && typeof event.changelog === 'object' ? event.changelog as Record<string, unknown> : null;
-  const items = Array.isArray(changelog?.items) ? changelog.items : [];
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    const entry = item as Record<string, unknown>;
-    if (typeof entry.field === 'string' && entry.field.toLowerCase() === 'status') {
-      const toStringValue = Reflect.get(entry, 'toString') as unknown;
-      return {
-        field: entry.field,
-        from: typeof entry.fromString === 'string' ? entry.fromString : null,
-        to: typeof toStringValue === 'string' ? toStringValue : null,
-      };
-    }
-  }
-  return null;
 }
 
 function parsePlatformSpikeResult(value: string | null): PlatformSpikeGraphResult | null {
@@ -1521,7 +1495,7 @@ resolver.define('configureProjectAutomation', async ({ payload, context }) => {
 });
 
 export async function handleIssueUpdated(event: JiraIssueUpdatedEvent): Promise<void> {
-  if (event.eventType !== 'avi:jira:updated:issue' || event.selfGenerated === true) return;
+  if (!shouldProcessJiraUpdatedEvent(event.eventType, event.selfGenerated)) return;
   const change = intakeStatusChange(event);
   if (!change) return;
   const issue = event.issue && typeof event.issue === 'object' ? event.issue as Record<string, unknown> : null;

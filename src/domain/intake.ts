@@ -40,6 +40,12 @@ export type IntakeDecision =
   | { outcome: 'awaiting-inputs'; missing: string[] }
   | { outcome: 'eligible'; noticeSourceId: string; manifestSourceIds: string[] };
 
+export interface IntakeStatusChange {
+  field: string;
+  from: string | null;
+  to: string | null;
+}
+
 const requiredKinds: readonly SourceKind[] = [
   'payer-notice',
   'independent-inventory',
@@ -120,6 +126,40 @@ export function validateSourceManifest(value: unknown): SourceManifest {
 export function activeSourceManifests(manifests: readonly SourceManifest[]): SourceManifest[] {
   const superseded = new Set(manifests.map((item) => item.supersedesSourceId).filter((item): item is string => Boolean(item)));
   return manifests.filter((item) => !superseded.has(item.sourceId));
+}
+
+export function shouldProcessJiraUpdatedEvent(eventType: unknown, selfGenerated: unknown): boolean {
+  return eventType === 'avi:jira:updated:issue' && selfGenerated !== true;
+}
+
+export function customFieldText(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const object = value as Record<string, unknown>;
+    for (const candidate of [object.value, object.id, object.key]) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    }
+  }
+  return null;
+}
+
+export function intakeStatusChange(event: { changelog?: unknown }): IntakeStatusChange | null {
+  const changelog = event.changelog && typeof event.changelog === 'object'
+    ? event.changelog as Record<string, unknown> : null;
+  const items = Array.isArray(changelog?.items) ? changelog.items : [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.field === 'string' && entry.field.trim().toLowerCase() === 'status') {
+      const toStringValue = Reflect.get(entry, 'toString') as unknown;
+      return {
+        field: entry.field.trim(),
+        from: typeof entry.fromString === 'string' ? entry.fromString : null,
+        to: typeof toStringValue === 'string' ? toStringValue : null,
+      };
+    }
+  }
+  return null;
 }
 
 export function evaluateIntakeTransition(input: IntakeTransition): IntakeDecision {

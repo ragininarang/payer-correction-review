@@ -6,6 +6,8 @@
 **Site:** `one-atlas-fnmi.atlassian.net`
 **Synthetic JSM project and issue:** `PCR` / `PCR-1`
 
+**Regression audit, December 1, 2026:** PASS. Added automated coverage for external-versus-self-generated Jira events, realistic status changelog parsing, supported notice-field payload shapes, repeated target-status transitions, conflicting payer identity and the rule that remittances cannot substitute for an independent inventory. The full repository now passes 48 tests, strict TypeScript, the production build and Forge lint.
+
 ## Implemented and verified
 
 - A versioned source-manifest contract for payer notice, local procedure, independent submitted-claims inventory, payment basis and remittance batch.
@@ -23,7 +25,7 @@
 - After five synthetic source manifests were registered, the live Jira trigger recorded exactly one `Intake qualified` event. The installed UI displayed `Automated intake checks passed` and stated that the intake check used no model call.
 - A live `No response` payer follow-up kept evidence version 1, the unresolved $100 amount and the financial result unchanged.
 - Adding the referenced synthetic replacement-payment evidence then created evidence version 2, changed the result to corrected and made the case ready for closure. Review history preserves the contact and evidence events separately.
-- Local strict TypeScript, production build, Forge lint and 34 tests pass.
+- Local strict TypeScript, production build, Forge lint and 48 tests pass.
 
 Atlassian documents that Jira updated events include a changelog and may include custom fields; oversized custom-field payloads may be omitted, so the handler safely falls back to the Jira REST API. Atlassian also notes trigger delivery may take up to three minutes. [Jira event reference](https://developer.atlassian.com/platform/forge/events-reference/jira/) · [Forge trigger reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/trigger/)
 
