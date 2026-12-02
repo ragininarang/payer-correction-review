@@ -109,6 +109,7 @@ export interface EvidenceAgentInput {
   revision: number;
   catalog: readonly EvidenceSourceDescriptor[];
   isRevisionCurrent: () => boolean | Promise<boolean>;
+  selectionMode?: 'model-planned' | 'deterministic-required';
 }
 
 export interface EvidenceAgentDependencies {
@@ -163,7 +164,14 @@ export async function runEvidenceAgent(
   const catalogById = new Map(input.catalog.map((source) => [source.sourceId, source]));
   if (catalogById.size !== input.catalog.length) throw new Error('Evidence source IDs must be unique.');
 
-  const plan = EvidencePlanSchema.parse(await dependencies.plan(input.catalog));
+  const selectionMode = input.selectionMode ?? 'model-planned';
+  const plan = selectionMode === 'deterministic-required'
+    ? EvidencePlanSchema.parse({
+      selectedSourceIds: input.catalog.filter((source) => source.permitted && source.closureCritical).map((source) => source.sourceId),
+      rationale: 'The controller selected every permitted closure-critical source without a planning model call.',
+    })
+    : EvidencePlanSchema.parse(await dependencies.plan(input.catalog));
+  const planningModelCalls = selectionMode === 'model-planned' ? 1 : 0;
   const selectedByPlanner = unique(plan.selectedSourceIds).filter((sourceId) => catalogById.has(sourceId));
   const permittedPlanner = selectedByPlanner.filter((sourceId) => catalogById.get(sourceId)!.permitted);
   const requiredPermitted = input.catalog
@@ -234,7 +242,7 @@ export async function runEvidenceAgent(
       coverage: { complete: false, missingClosureCriticalSourceIds },
       summary: 'The case revision changed before evidence analysis could publish.', needsHumanReview: true,
       terminalReason: 'stale-revision',
-      observability: { modelCalls: 1, toolCalls: selected.length, selectedByPlanner, controllerAdded },
+      observability: { modelCalls: planningModelCalls, toolCalls: selected.length, selectedByPlanner, controllerAdded },
     });
   }
 
@@ -258,7 +266,7 @@ export async function runEvidenceAgent(
     summary: analysis.summary,
     needsHumanReview: analysis.needsHumanReview || missingClosureCriticalSourceIds.length > 0,
     terminalReason,
-    observability: { modelCalls: 2, toolCalls: selected.length, selectedByPlanner, controllerAdded },
+    observability: { modelCalls: planningModelCalls + 1, toolCalls: selected.length, selectedByPlanner, controllerAdded },
   });
 }
 

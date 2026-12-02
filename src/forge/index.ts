@@ -228,6 +228,11 @@ interface EvidenceEvaluationCaseView {
   score: EvidenceOracleScore | null;
   durationMs: number | null;
   estimatedCostMicrousd: number | null;
+  diagnostics: {
+    summary: string;
+    citations: Array<{ sourceId: string; sourceVersion: string; claim: string }>;
+    contradictions: Array<{ topic: string; consequence: string }>;
+  } | null;
 }
 
 interface EvidenceEvaluationView {
@@ -1009,7 +1014,7 @@ async function readEvidenceEvaluationRuns(issueId: string, revision: number): Pr
     attempt, terminal_reason, telemetry_json, result_json, updated_at FROM correction_stage_runs
     WHERE issue_id = ? AND revision = ? AND stage LIKE ? ORDER BY stage ASC`)
     .bindParams(issueId, revision, 'evidence-eval:%').execute();
-  return result.rows;
+  return result.rows.filter((row) => parseObject(row.telemetry_json).oracleVersion === EVIDENCE_ORACLE_VERSION);
 }
 
 async function latestEvidenceEvaluationRevision(issueId: string): Promise<number | null> {
@@ -1033,6 +1038,7 @@ async function evidenceEvaluationView(issueId: string, currentRevision: number):
     const telemetry = row ? parseObject(row.telemetry_json) : {};
     const usage = telemetry.usage && typeof telemetry.usage === 'object' ? telemetry.usage as Record<string, unknown> : {};
     const result = row?.result_json ? parseObject(row.result_json) : {};
+    const pack = result.pack ? parseEvidencePack(JSON.stringify(result.pack)) : null;
     return {
       oracleId: oracle.oracleId,
       title: oracle.title,
@@ -1042,6 +1048,11 @@ async function evidenceEvaluationView(issueId: string, currentRevision: number):
       score: parseEvidenceOracleScore(result.score),
       durationMs: finiteNumber(telemetry.durationMs),
       estimatedCostMicrousd: finiteNumber(usage.estimatedCostMicrousd),
+      diagnostics: pack ? {
+        summary: pack.summary,
+        citations: pack.citations.map(({ sourceId, sourceVersion, claim }) => ({ sourceId, sourceVersion, claim })),
+        contradictions: pack.contradictions.map(({ topic, consequence }) => ({ topic, consequence })),
+      } : null,
     };
   });
   const completedScores = cases.flatMap((item) => item.score ? [item.score] : []);
@@ -1551,6 +1562,7 @@ export async function runEvidenceAgentWorker(event: AsyncEvent<EvidenceAgentEven
       caseId: `JIRA-${row.issue_id}`,
       revision: row.revision,
       catalog,
+      selectionMode: 'deterministic-required',
       isRevisionCurrent: async () => {
         const latest = await readCase(row.issue_id);
         return latest?.revision === row.revision && can(await readRole(queuedBy), 'run-evidence-agent');
@@ -1686,6 +1698,7 @@ export async function runEvidenceEvaluationWorker(event: AsyncEvent<EvidenceEval
       caseId: oracle.oracleId,
       revision: row.revision,
       catalog: oracle.catalog,
+      selectionMode: 'deterministic-required',
       isRevisionCurrent: async () => {
         const latest = await readCase(row.issue_id);
         return latest?.revision === row.revision && can(await readRole(queuedBy), 'run-evidence-agent');

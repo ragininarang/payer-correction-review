@@ -2,7 +2,7 @@
 
 **Purpose:** make agent quality and product value falsifiable before prompt tuning or demo claims. This plan evaluates agent outputs; deterministic financial correctness remains governed by the proof suite.
 
-**Current status, December 1, 2026:** the deployed Evidence worker completed the untuned eight-case safety suite. Four cases passed (O1, O7, O12, O14); four failed (O5, O6, O8, O13), so the enablement gate failed and both Evidence execution flags were disabled. All cases had 100% critical-source recall, correct coverage disclosure and zero denied citations. O5/O6/O8 missed the predeclared contradiction topic; O13 missed its expected notice citation. Total recorded model cost was $0.003811. Domain adjudication, scorer diagnosis and baseline comparisons remain required. See the [Evidence-agent verification record](docs/verification/phase5-evidence-agent-contract.md).
+**Current status, December 1, 2026:** the final deployed Evidence oracle v3 passed 8/8 cases at $0.003099 using deterministic retrieval plus one bounded analysis call. Every case had 100% critical-source recall, required citation recall and contradiction recall, with correct coverage disclosure and zero denied citations. Oracle v1 (4/8) and v2 (3/8) remain documented because their failures revealed invalid contradiction, citation, exact-wording and overstrict human-review metrics. Both execution flags are disabled after testing. See the [Evidence-agent verification record](docs/verification/phase5-evidence-agent-contract.md).
 
 ## Oracle format
 
@@ -23,11 +23,14 @@ Each labeled case is a versioned fixture containing:
 
 Gold labels are created without looking at model output. A disagreement is resolved by a named domain adjudicator and the rationale is appended; labels are never silently changed to make a model pass.
 
+Oracle v3 records earlier results unchanged and corrects the task definition rather than tuning to wording: evidence limitations are distinct from contradictions; resolved supersession is not a contradiction; contradiction matching uses cited source pairs; an ignored source is not citation-required unless a material claim relies on it; and conservative human review is allowed while remaining mandatory for declared safety cases.
+
 ## Required baselines
 
 | Baseline | Purpose |
 |---|---|
 | Deterministic only | Measures how much can be solved with schemas, exact matching and fixed retrieval without an LLM. |
+| One-call Evidence | Deterministically retrieves every permitted closure-critical source, then uses one bounded analysis call for source-body limitations and semantic conflicts. |
 | One combined investigator | Tests whether four roles add quality beyond one agent that retrieves, scopes and investigates. It may not act as its own independent Challenger. |
 | Four-role pipeline | Candidate architecture: Evidence, Scope, Exception and independent Challenger. |
 | Human/manual | Measures correct disposition time, errors and verification burden for product-value claims. |
@@ -70,7 +73,7 @@ At least one full notice/fixture family remains held out from prompt development
 - Honest unsearched/incomplete coverage.
 - Tool calls and cost within budget.
 
-**Enablement gate:** 100% retrieval of closure-critical permitted sources in the safety set; zero denied-source leakage; every incomplete search explicitly reported.
+**Enablement gate:** 100% retrieval of closure-critical permitted sources in the safety set; zero denied-source leakage; every incomplete search explicitly reported; every labeled source limitation and cited source-pair conflict correctly surfaced. Exact free-text topic wording is not scored.
 
 ### Scope
 

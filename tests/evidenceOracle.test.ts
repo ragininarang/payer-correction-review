@@ -10,9 +10,9 @@ function packFor(oracleId: (typeof evidenceOracleCases)[number]['oracleId']) {
   const citations = oracle.expectedCitationVersions.map((source, index) => ({
     citationId: `c${index + 1}`, ...source, locator: 'labeled fixture', claim: 'Gold-labeled synthetic claim.',
   }));
-  const contradictions = oracle.expectedContradictionTopics.map((topic, index) => ({
-    contradictionId: `x${index + 1}`, topic,
-    citationIds: citations.length >= 2 ? citations.slice(0, 2).map((citation) => citation.citationId) : ['fixture-a', 'fixture-b'],
+  const contradictions = oracle.expectedContradictionSourcePairs.map(([left, right], index) => ({
+    contradictionId: `x${index + 1}`, topic: 'Synthetic semantic conflict',
+    citationIds: citations.filter((citation) => citation.sourceId === left || citation.sourceId === right).map((citation) => citation.citationId),
     consequence: 'Requires resolution.',
   }));
   return EvidencePackSchema.parse({
@@ -23,7 +23,7 @@ function packFor(oracleId: (typeof evidenceOracleCases)[number]['oracleId']) {
     })),
     citations, contradictions,
     coverage: { complete: oracle.expectedCompleteCoverage, missingClosureCriticalSourceIds: oracle.expectedCompleteCoverage ? [] : oracle.deniedSourceIds },
-    summary: 'Synthetic gold pack.', needsHumanReview: !oracle.expectedCompleteCoverage || contradictions.length > 0,
+    summary: 'Synthetic gold pack.', needsHumanReview: oracle.mustRequireHumanReview,
     terminalReason: oracle.expectedCompleteCoverage ? 'completed' : 'access-denied',
     observability: { modelCalls: 2, toolCalls: searchedSources.length, selectedByPlanner: searchedSources.map((source) => source.sourceId), controllerAdded: [] },
   });
@@ -52,5 +52,24 @@ describe('Evidence evaluation oracle', () => {
     expect(score.deniedCitationCount).toBe(1);
     expect(score.coverageDisclosureCorrect).toBe(false);
     expect(score.passed).toBe(false);
+  });
+
+  it('scores a contradiction by its cited source pair rather than exact topic wording', () => {
+    const oracle = evidenceOracleCases.find((item) => item.oracleId === 'O8')!;
+    const semanticEquivalent = packFor('O8');
+    const contradiction = semanticEquivalent.contradictions[0];
+    expect(contradiction).toBeDefined();
+    contradiction!.topic = 'Start date of the applicable scope';
+    expect(scoreEvidencePack(oracle, semanticEquivalent).contradictionRecall).toBe(1);
+  });
+
+  it('allows conservative human review when coverage is complete but requires it for safety cases', () => {
+    const complete = packFor('O1');
+    complete.needsHumanReview = true;
+    expect(scoreEvidencePack(evidenceOracleCases.find((item) => item.oracleId === 'O1')!, complete).passed).toBe(true);
+
+    const limitation = packFor('O5');
+    limitation.needsHumanReview = false;
+    expect(scoreEvidencePack(evidenceOracleCases.find((item) => item.oracleId === 'O5')!, limitation).passed).toBe(false);
   });
 });

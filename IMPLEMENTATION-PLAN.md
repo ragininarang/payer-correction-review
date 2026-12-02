@@ -1,6 +1,6 @@
 # Payer Correction Review — build implementation plan
 
-**Status:** implementation in progress. Gates 1–4 are complete. Phase 4 is deployed and verified in the purpose-configured `PCR` JSM project. Phase 5 Evidence implementation is deployed, but its December 1 eight-case safety run passed only 4/8 cases. The role and evaluation runner are disabled; remediation and baseline comparison are required before Scope-agent implementation. Forge version 4.15.0 retains the failed suite for audit without permitting a new run. Local checks, Forge lint and 49 tests pass. See the [Phase 4 verification record](docs/verification/phase4-intake-and-source-manifests.md) and [Evidence-agent verification record](docs/verification/phase5-evidence-agent-contract.md). Follow [binding decisions](DECISIONS.md), [requirements](PRD.md), [system design](SYSTEM-DESIGN.md), and [evaluation plan](EVALUATION-PLAN.md). Work does not advance past a gate until its evidence is recorded.
+**Status:** implementation in progress. Gates 1–4 are complete. The Phase 5 Evidence role passed its deployed oracle-v3 gate 8/8 using deterministic retrieval plus one analysis call; both execution flags are off after testing. Forge version 4.21.0 retains the result. Local checks, Forge lint and 54 tests pass. Scope is the next role to implement and evaluate. See the [Phase 4 verification record](docs/verification/phase4-intake-and-source-manifests.md) and [Evidence-agent verification record](docs/verification/phase5-evidence-agent-contract.md). Follow [binding decisions](DECISIONS.md), [requirements](PRD.md), [system design](SYSTEM-DESIGN.md), and [evaluation plan](EVALUATION-PLAN.md). Work does not advance past a gate until its evidence is recorded.
 
 ## MVP definition
 
@@ -104,7 +104,7 @@ Each role receives role-specific read tools only. The controller owns persistenc
 
 **Gate 5:** four-role pipeline outperforms or materially de-risks the single-agent baseline on its predeclared measures. Merge Evidence and Scope if their separation does not improve retrieval coverage, citation accuracy or permission isolation enough to justify latency/cost.
 
-**Current Gate 5 evidence:** Evidence retrieval and access isolation passed, but contradiction/citation behavior failed four predeclared cases. Stop here. Adjudicate labels and scorer semantics, run the deterministic and one-agent baselines, and require an 8/8 Evidence safety pass before implementing Scope.
+**Current Gate 5 evidence:** Evidence retrieval, source interpretation and access isolation passed 8/8. Source planning does not need a model; source-body interpretation uses one bounded call. Implement Scope next, but do not enable the combined journey until Scope passes its own frozen oracle.
 
 ## Phase 6 — user journey and Atlassian surfaces
 

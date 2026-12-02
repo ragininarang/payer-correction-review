@@ -108,6 +108,11 @@ interface EvidenceEvaluationView {
       contradictionRecall: number; deniedCitationCount: number; coverageDisclosureCorrect: boolean } | null;
     durationMs: number | null;
     estimatedCostMicrousd: number | null;
+    diagnostics: {
+      summary: string;
+      citations: Array<{ sourceId: string; sourceVersion: string; claim: string }>;
+      contradictions: Array<{ topic: string; consequence: string }>;
+    } | null;
   }>;
   completedCount: number;
   passedCount: number;
@@ -572,6 +577,7 @@ function App() {
       <p>{evidenceEvaluation ? `${evidenceEvaluation.completedCount} of ${evidenceEvaluation.cases.length} cases completed; ${evidenceEvaluation.passedCount} passed.` : 'Run the predeclared eight-case safety set before relying on this agent.'} {evidenceEvaluation?.gatePassed ? 'The Evidence enablement gate passed.' : evidenceEvaluationFinished ? 'The enablement gate did not pass.' : ''}</p>
       {evidenceEvaluation && !evidenceEvaluation.isCurrentRevision && <p>Archived result from evidence version {evidenceEvaluation.revision}. It is retained for audit and does not describe the current evidence version.</p>}
       {evidenceEvaluation && <ul>{evidenceEvaluation.cases.map((item) => <li key={item.oracleId}><strong>{item.oracleId}</strong> {item.title}: {item.score ? <>{item.score.passed ? 'Passed' : 'Failed'} — sources {Math.round(item.score.closureCriticalRecall * 100)}%, citations {Math.round(item.score.citationVersionRecall * 100)}%, contradictions {Math.round(item.score.contradictionRecall * 100)}%, coverage {item.score.coverageDisclosureCorrect ? 'correct' : 'incorrect'}, denied citations {item.score.deniedCitationCount}</> : sentence(item.status)}</li>)}</ul>}
+      {evidenceEvaluation && <details><summary>Evaluation diagnostics</summary>{evidenceEvaluation.cases.map((item) => item.diagnostics && <section key={`${item.oracleId}-diagnostics`}><h3>{item.oracleId} model output</h3><p>{item.diagnostics.summary}</p><p><strong>Citations:</strong> {item.diagnostics.citations.length ? item.diagnostics.citations.map((citation) => `${citation.sourceId}@${citation.sourceVersion}: ${citation.claim}`).join(' | ') : 'None'}</p><p><strong>Contradictions:</strong> {item.diagnostics.contradictions.length ? item.diagnostics.contradictions.map((contradiction) => `${contradiction.topic}: ${contradiction.consequence}`).join(' | ') : 'None'}</p></section>)}</details>}
       {evidenceEvaluation && <p>Recorded model cost: ${(evidenceEvaluation.totalEstimatedCostMicrousd / 1_000_000).toFixed(6)}.</p>}
       {evidenceEvaluationEnabled ? <Button isDisabled={busy || !openAiConfigured || evidenceEvaluationActive || evidenceEvaluationFinished || !can(view.actorRole, 'run-evidence-agent')} onClick={() => void startEvidenceEvaluation()}>
         {evidenceEvaluationActive ? 'Safety evaluation running' : evidenceEvaluationFinished ? 'Safety evaluation complete' : 'Run eight-case safety evaluation'}

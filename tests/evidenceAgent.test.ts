@@ -20,6 +20,28 @@ const emptyAnalysis: EvidenceAnalysis = {
 };
 
 describe('Evidence agent production contract', () => {
+  it('supports a one-call baseline by selecting every required source deterministically', async () => {
+    const plan = vi.fn(async () => ({ selectedSourceIds: ['optional'], rationale: 'Must not run.' }));
+    const pack = await runEvidenceAgent({
+      caseId: 'PCR-BASELINE', revision: 1, selectionMode: 'deterministic-required',
+      catalog: [
+        source({ sourceId: 'notice', sourceKind: 'payer-notice' }),
+        source({ sourceId: 'inventory', sourceKind: 'independent-inventory' }),
+        source({ sourceId: 'optional', sourceKind: 'local-procedure', closureCritical: false }),
+      ],
+      isRevisionCurrent: () => true,
+    }, {
+      plan,
+      readSource: async (sourceId, sourceVersion) => ({ sourceId, sourceVersion, content: `${sourceId} synthetic content` }),
+      analyze: async () => emptyAnalysis,
+    });
+
+    expect(plan).not.toHaveBeenCalled();
+    expect(pack.searchedSources.map((item) => item.sourceId)).toEqual(['notice', 'inventory']);
+    expect(pack.observability.modelCalls).toBe(1);
+    expect(pack.observability.toolCalls).toBe(2);
+  });
+
   it('adds omitted closure-critical sources and never reads denied content', async () => {
     const catalog = [
       source({ sourceId: 'notice-v1' }),
